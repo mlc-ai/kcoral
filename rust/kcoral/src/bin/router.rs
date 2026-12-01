@@ -90,19 +90,28 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
-    let mut application = app(pool);
+    let mut application = app(pool.clone());
     if let Some(ref jobs) = jobs {
         application = application.merge(jobs.routes());
     }
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(listen = %listener.local_addr()?, "KCoral router listening");
     let shutdown_jobs = jobs.clone();
+    let shutdown_pool = pool.clone();
     let serving = axum::serve(listener, application)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
-            if let Some(jobs) = shutdown_jobs {
+            if let Some(ref jobs) = shutdown_jobs {
                 jobs.begin_shutdown();
             }
+            shutdown_pool.begin_shutdown();
+            // Let Axum stop accepting while executions finish on existing streams.
+            tokio::spawn(async move {
+                if let Some(jobs) = shutdown_jobs {
+                    jobs.shutdown().await;
+                }
+                shutdown_pool.shutdown().await;
+            });
         })
         .await;
     if let Some(jobs) = jobs {

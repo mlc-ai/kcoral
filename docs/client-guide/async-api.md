@@ -58,7 +58,8 @@ return types are available in the [Python API reference](../python-api/index.rst
 
 `submit(..., timeout_seconds=300)` sets the node's execution budget. Worker and
 GPU waiting follow the existing execution protocol. `job.result(timeout=60)`
-limits client waiting and raises `TimeoutError` when that budget expires. The
+limits the total time spent polling and downloading the result, and raises
+`TimeoutError` when that budget expires. The
 job continues and can be queried again with the same ID. Omitting `timeout`
 waits indefinitely. `poll_interval` defaults to one second and must be positive.
 

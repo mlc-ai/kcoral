@@ -313,6 +313,7 @@ pub(super) async fn forward_request(
         state.queued_at = None;
     }
     let mut guard = acquired.map_err(|error| match error {
+        AcquireError::Shutdown => ForwardError::Shutdown,
         AcquireError::QueueFull => ForwardError::QueueFull,
         AcquireError::TimedOut => ForwardError::QueueTimeout,
     })?;
@@ -493,8 +494,12 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
     info!(listen = %listener.local_addr()?, "KCoral router listening");
-    axum::serve(listener, app(pool))
-        .with_graceful_shutdown(shutdown)
+    axum::serve(listener, app(pool.clone()))
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            pool.begin_shutdown();
+            tokio::spawn(async move { pool.shutdown().await });
+        })
         .await?;
     Ok(())
 }

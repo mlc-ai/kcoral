@@ -5,13 +5,17 @@ import json
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import pytest
 from test_gateway import ready_nodes, running_app, running_router, wait_until
 
 from kcoral import Client, KCoralError, Program, TransportError
+from kcoral.protocol import _encode_response, compute_blob_hash
 
 
 def program_with_result(data=b"binary\x00\xff" * 1000, *, delay=0, fail=False):
@@ -398,12 +402,128 @@ async def _graceful_shutdown_saves_dispatched_result(tmp_path):
                     return record["state"] == "COMPLETED"
 
                 await wait_until(saved)
-    async with running_router(tmp_path / "second", *options) as url:
-        with Client(url) as client:
-            assert (await asyncio.to_thread(client.get_job(handle.id).result, timeout=2)).completed
+                # Workers remain connected while the Router drains and exits.
+                assert await asyncio.to_thread(process.wait, timeout=5) == 0
+                # The old process must release the store lock before node teardown.
+                async with running_router(tmp_path / "replacement", *options) as replacement:
+                    with Client(replacement) as restored:
+                        outcome = await asyncio.to_thread(
+                            restored.get_job(handle.id).result, timeout=2
+                        )
+                        assert outcome.completed
 
 
 @pytest.mark.parametrize("job_id", ["../health", "", None, "A" * 32])
 def test_invalid_handle_id(job_id):
     with Client("http://router") as client, pytest.raises(ValueError):
         client.get_job(job_id)
+
+
+@pytest.mark.parametrize("size", [16, 2 * 1024 * 1024])
+def test_submit_ignores_blobs_from_rejected_uploads(tmp_path, size):
+    asyncio.run(_submit_ignores_blobs_from_rejected_uploads(tmp_path, size))
+
+
+async def _submit_ignores_blobs_from_rejected_uploads(tmp_path, size):
+    program = Program()
+    expected = b"a" * size
+    value = program.upload(id="value", kind="bytes", value=expected)
+    program.return_(key="data", value=value)
+    with pytest.raises(ValueError):
+        program.upload(id="value", kind="bytes", value=b"b" * size)
+    async with running_router(tmp_path, "--job-dir", str(tmp_path / "jobs")) as url:
+        async with running_app(url, "worker", tmp_path / "worker"):
+            await ready_nodes(url, 1)
+            with Client(url) as client:
+                job = await asyncio.to_thread(client.submit, program)
+                assert (await asyncio.to_thread(job.result, timeout=10))["data"] == expected
+
+
+@pytest.mark.parametrize("format", ["json", "multipart", "error"])
+@pytest.mark.parametrize("delivery", ["drip", "stall"])
+def test_result_deadline_covers_response_body(format, delivery):
+    payload = {
+        "status": "COMPLETED",
+        "request_id": str(uuid.uuid4()),
+        "queue_ms": 0,
+        "elapsed_ms": 0,
+        "lease_wait_ms": 0,
+        "lease_held_ms": 0,
+        "results": {},
+        "stdout": "",
+        "stderr": "",
+        "stdout_truncated": False,
+        "stderr_truncated": False,
+    }
+    if format == "error":
+        payload = {"status": "ERROR", "error": {"kind": "engine", "message": "failed"}}
+    elif format == "multipart":
+        payload["results"] = {
+            "data": {"type": "bytes", "part": "return:0", "sha256": compute_blob_hash(b"binary")}
+        }
+    chunks, content_type = _encode_response(
+        payload, {"return:0": b"binary"} if format == "multipart" else {}
+    )
+    body = b"".join(chunks)
+    stop = threading.Event()
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            requests.append((self.path, self.client_address))
+            request_number = len(requests)
+            self.send_response(500 if format == "error" else 200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                if request_number == 1:
+                    for index in range(16):
+                        self.wfile.write(body[index : index + 1])
+                        self.wfile.flush()
+                        delay = 1 if delivery == "stall" and index == 4 else 0.03
+                        if stop.wait(delay):
+                            return
+                    self.wfile.write(body[16:])
+                else:
+                    if request_number == 3:
+                        # Cross the previous successful read's deadline while
+                        # reusing its connection; its watchdog must be cancelled.
+                        time.sleep(0.3)
+                    self.wfile.write(body)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with Client(f"http://127.0.0.1:{server.server_port}") as client:
+            handle = client.get_job(str(uuid.uuid4()))
+            started = time.monotonic()
+            with pytest.raises(TimeoutError):
+                handle.result(timeout=0.2)
+            assert time.monotonic() - started < 0.3
+            stop.set()
+            # A download timeout leaves the job available for another read.
+            for timeout in (0.2, 2):
+                if format == "error":
+                    with pytest.raises(KCoralError, match="failed"):
+                        handle.result(timeout=timeout)
+                else:
+                    result = handle.result(timeout=timeout)
+                    assert result.completed
+                    if format == "multipart":
+                        assert result["data"] == b"binary"
+            assert requests[1][1] == requests[2][1]
+    finally:
+        stop.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

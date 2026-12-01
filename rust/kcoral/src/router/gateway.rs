@@ -47,8 +47,10 @@ impl RouterGateway for RouterGatewayService {
             return Err(Status::unauthenticated("invalid node bearer token"));
         }
         let mut stream = request.into_inner();
-        let first = tokio::time::timeout(FIRST_FRAME_TIMEOUT, stream.message())
-            .await
+        let first = tokio::select! {
+            _ = self.pool.gateway_closed() => return Err(Status::unavailable("router is shutting down")),
+            first = tokio::time::timeout(FIRST_FRAME_TIMEOUT, stream.message()) => first,
+        }
             .map_err(|_| Status::deadline_exceeded("timed out waiting for initial status"))??
             .ok_or_else(|| {
                 Status::invalid_argument("control stream ended before initial status")
@@ -65,7 +67,11 @@ impl RouterGateway for RouterGatewayService {
         tokio::spawn(async move {
             let _keep_response_open = commands_tx;
             let reason = loop {
-                match stream.message().await {
+                let message = tokio::select! {
+                    _ = pool.gateway_closed() => break "router is shutting down".to_string(),
+                    message = stream.message() => message,
+                };
+                match message {
                     Ok(Some(status)) => {
                         if let Err(error) = pool
                             .record_status(Some(&node_id), &connection_id, status)
@@ -95,8 +101,10 @@ impl RouterGateway for RouterGatewayService {
             return Err(Status::unauthenticated("invalid node bearer token"));
         }
         let mut stream = request.into_inner();
-        let first = tokio::time::timeout(FIRST_FRAME_TIMEOUT, stream.message())
-            .await
+        let first = tokio::select! {
+            _ = self.pool.gateway_closed() => return Err(Status::unavailable("router is shutting down")),
+            first = tokio::time::timeout(FIRST_FRAME_TIMEOUT, stream.message()) => first,
+        }
             .map_err(|_| Status::deadline_exceeded("timed out waiting for data hello"))??
             .ok_or_else(|| Status::invalid_argument("data stream ended before hello"))?;
         if !first.request_id.is_empty() {
@@ -137,12 +145,20 @@ impl RouterGateway for RouterGatewayService {
         let pool = self.pool.clone();
         tokio::spawn(async move {
             let reason = loop {
-                match stream.message().await {
+                let message = tokio::select! {
+                    _ = pool.gateway_closed() => break "router is shutting down".to_string(),
+                    message = stream.message() => message,
+                };
+                match message {
                     Ok(Some(frame)) => {
                         if matches!(frame.payload, Some(Payload::Hello(_))) {
                             break "data stream sent a second hello".to_string();
                         }
-                        if incoming_tx.send(frame).await.is_err() {
+                        let sent = tokio::select! {
+                            _ = pool.gateway_closed() => break "router is shutting down".to_string(),
+                            sent = incoming_tx.send(frame) => sent,
+                        };
+                        if sent.is_err() {
                             break "router stopped consuming the data slot".to_string();
                         }
                     }
@@ -154,10 +170,12 @@ impl RouterGateway for RouterGatewayService {
                 .await;
         });
 
+        let response_pool = self.pool.clone();
         let outgoing = try_stream! {
             loop {
                 if closed.borrow().is_some() { Err(closing_slot.close_status())?; }
                 let item = tokio::select! {
+                    _ = response_pool.gateway_closed() => break,
                     item = outgoing_rx.recv() => item,
                     _ = closed.changed() => Some(Err(closing_slot.close_status())),
                 };

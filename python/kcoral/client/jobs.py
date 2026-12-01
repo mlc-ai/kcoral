@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import math
+import socket
+import threading
 import time
+from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -78,7 +81,8 @@ class JobHandle:
     def result(self, timeout: float | None = None, *, poll_interval: float = 1.0) -> ProgramResult:
         """Wait for and download the existing ProgramResult, including FAILED results.
 
-        ``timeout`` is a positive, finite client waiting budget in seconds.
+        ``timeout`` is a positive, finite client budget for polling and downloading
+        the result, in seconds.
         ``None`` waits indefinitely. A waiting timeout raises ``TimeoutError``;
         the server keeps the job. Server execution errors raise ``KCoralError``.
         Results can be read repeatedly until the configured retention expires.
@@ -99,12 +103,20 @@ class JobHandle:
                 with closing(
                     self._client._request("GET", f"/jobs/{self.id}/result", stream=True, **kwargs)
                 ) as response:
+                    if deadline is not None and not response.is_closed:
+                        response.stream = _DeadlineStream(response, deadline)
                     if response.status_code == 200:
                         body, binary_parts = _response_body(response)
-                        return _parse_program_result(body, binary_parts)
+                        result = _parse_program_result(body, binary_parts)
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise TimeoutError(f"timed out waiting for job {self.id}")
+                        return result
                     if response.status_code != 202:
-                        raise _server_error(response)
-            except TransportError as exc:
+                        error = _server_error(response)
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise TimeoutError(f"timed out waiting for job {self.id}")
+                        raise error
+            except (TransportError, TimeoutError) as exc:
                 if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError(f"timed out waiting for job {self.id}") from exc
                 raise
@@ -112,3 +124,57 @@ class JobHandle:
             if deadline is not None:
                 delay = min(delay, max(0, deadline - time.monotonic()))
             time.sleep(delay)
+
+
+class _DeadlineStream(httpx.SyncByteStream):
+    """Limit the entire response body, including a read that stalls near the deadline."""
+
+    def __init__(self, response: httpx.Response, deadline: float) -> None:
+        self._stream = response.stream
+        self._deadline = deadline
+        self._lock = threading.Lock()
+        self._closed = False
+        self._timer: threading.Timer | None = None
+        network_stream = response.extensions.get("network_stream")
+        self._socket = None if network_stream is None else network_stream.get_extra_info("socket")
+        if self._socket is not None:
+            # HTTPX read timeouts apply separately to each socket operation. A
+            # watchdog also interrupts a blocked read at the absolute deadline.
+            self._timer = threading.Timer(max(0, deadline - time.monotonic()), self._interrupt)
+            self._timer.daemon = True
+            self._timer.start()
+
+    def __iter__(self) -> Iterator[bytes]:
+        iterator = iter(self._stream)
+        while True:
+            if time.monotonic() >= self._deadline:
+                raise TimeoutError("job result download exceeded its deadline")
+            try:
+                chunk = next(iterator)
+            except StopIteration:
+                if time.monotonic() >= self._deadline:
+                    raise TimeoutError("job result download exceeded its deadline")
+                return
+            if time.monotonic() >= self._deadline:
+                raise TimeoutError("job result download exceeded its deadline")
+            yield chunk
+
+    def _interrupt(self) -> None:
+        with self._lock:
+            if not self._closed:
+                try:
+                    self._socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # The peer may already have closed this connection.
+
+    def close(self) -> None:
+        # Stop the watchdog before HTTPX returns the connection to its pool.
+        with self._lock:
+            self._closed = True
+            if self._timer is not None:
+                self._timer.cancel()
+        try:
+            self._stream.close()
+        finally:
+            if self._timer is not None:
+                self._timer.join()

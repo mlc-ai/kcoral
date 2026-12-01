@@ -15,6 +15,7 @@ use std::{
 #[cfg(test)]
 use tokio::sync::mpsc;
 use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use tracing::info;
 use uuid::Uuid;
@@ -147,6 +148,8 @@ struct PoolInner {
     // Tickets of queued requests in arrival order. Only the front may take a slot.
     waiters: StdMutex<VecDeque<u64>>,
     next_ticket: AtomicU64,
+    draining: CancellationToken,
+    gateway_closed: CancellationToken,
 }
 
 #[derive(Clone)]
@@ -172,12 +175,45 @@ impl NodePool {
                 notify: Notify::new(),
                 waiters: StdMutex::new(VecDeque::new()),
                 next_ticket: AtomicU64::new(0),
+                draining: CancellationToken::new(),
+                gateway_closed: CancellationToken::new(),
             }),
         })
     }
 
     pub(super) fn node_token(&self) -> Option<&str> {
         self.inner.config.node_token.as_deref()
+    }
+
+    pub fn begin_shutdown(&self) {
+        self.inner.draining.cancel();
+    }
+
+    /// Drain assigned executions before ending the long-lived gateway streams.
+    pub async fn shutdown(&self) {
+        self.begin_shutdown();
+        loop {
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self
+                .inner
+                .state
+                .lock()
+                .await
+                .nodes
+                .iter()
+                .all(|node| node.in_flight == 0)
+            {
+                break;
+            }
+            notified.await;
+        }
+        self.inner.gateway_closed.cancel();
+    }
+
+    pub(super) async fn gateway_closed(&self) {
+        self.inner.gateway_closed.cancelled().await;
     }
 
     pub(super) async fn record_status(
@@ -382,7 +418,9 @@ impl NodePool {
     ) -> Option<SlotGuard> {
         let mut state = self.inner.state.lock().await;
         // New arrivals wait behind queued requests, and queued requests go in order.
-        if self.inner.waiters.lock().unwrap().front().copied() != ticket {
+        if self.inner.draining.is_cancelled()
+            || self.inner.waiters.lock().unwrap().front().copied() != ticket
+        {
             return None;
         }
         let now = Instant::now();
@@ -426,6 +464,9 @@ impl NodePool {
         preferred: Option<&str>,
         request_id: &str,
     ) -> Result<SlotGuard, AcquireError> {
+        if self.inner.draining.is_cancelled() {
+            return Err(AcquireError::Shutdown);
+        }
         if let Some(route) = self.try_acquire(preferred, request_id).await {
             return Ok(route);
         }
@@ -447,8 +488,12 @@ impl NodePool {
             {
                 return Ok(route);
             }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return Err(AcquireError::TimedOut);
+            tokio::select! {
+                biased;
+                _ = self.inner.draining.cancelled() => return Err(AcquireError::Shutdown),
+                result = tokio::time::timeout_at(deadline, notified) => {
+                    if result.is_err() { return Err(AcquireError::TimedOut); }
+                }
             }
         }
     }
@@ -771,6 +816,8 @@ impl Drop for QueueTicket {
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum AcquireError {
+    #[error("router is shutting down")]
+    Shutdown,
     #[error("router queue is full")]
     QueueFull,
     #[error("no compatible node became available before the queue timeout")]
@@ -857,6 +904,48 @@ mod tests {
         );
         guard.finish().await;
         assert_eq!(pool.health().await["load"]["requests_in_progress"], 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_rejects_waiters_and_drains_assigned_executions() {
+        let pool = NodePool::new(config()).unwrap();
+        pool.record_status(None, "control", status("one", true, "cpu"))
+            .await
+            .unwrap();
+        pool.register_slot(slot("one", "first")).await.unwrap();
+        let guard = pool.acquire(None, "assigned").await.unwrap();
+        let queued_pool = pool.clone();
+        let queued = tokio::spawn(async move { queued_pool.acquire(None, "queued").await });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while pool.health().await["load"]["requests_waiting"] != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let draining_pool = pool.clone();
+        let draining = tokio::spawn(async move { draining_pool.shutdown().await });
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), queued)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(AcquireError::Shutdown)
+        ));
+        assert!(matches!(
+            pool.acquire(None, "new-request").await,
+            Err(AcquireError::Shutdown)
+        ));
+        assert!(!draining.is_finished());
+        assert!(!pool.inner.gateway_closed.is_cancelled());
+        guard.finish().await;
+        tokio::time::timeout(Duration::from_secs(1), draining)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pool.inner.gateway_closed.is_cancelled());
+        assert_eq!(pool.health().await["load"]["requests_waiting"], 0);
     }
 
     #[tokio::test]

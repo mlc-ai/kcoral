@@ -197,7 +197,12 @@ class Client:
             or any(not 33 <= ord(char) <= 126 for char in key)
         ):
             raise ValueError("idempotency_key must contain 1-128 visible ASCII characters")
-        files = _program_files(program, options, set(program._blobs))
+        referenced_blobs = {
+            instruction["blob"]
+            for instruction in program.instructions
+            if instruction["op"] == "upload" and "blob" in instruction
+        }
+        files = _program_files(program, options, referenced_blobs)
         for attempt in range(2):
             try:
                 with closing(
