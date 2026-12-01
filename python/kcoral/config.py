@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -48,6 +49,11 @@ class ServerConfig:
     sandbox_readonly_paths: list[Path] = field(default_factory=list)
     lease_policy: str = "fifo"  # "fair" takes turns between clients on each GPU
     worker_termination_grace_seconds: float = 5.0  # SIGTERM-to-SIGKILL window on kill
+    # Opt-in (0 disables; sandbox="none" only): how long a worker kill may hold its
+    # GPU lease before releasing it, once SIGKILL has reached the whole tree and the
+    # GPU is idle. The worker's seat stays out of service until its tree exits.
+    # Must exceed twice worker_termination_grace_seconds.
+    worker_kill_lease_seconds: float = 0.0
     max_request_bytes: int = 256 * 1024**2  # 256 MB request cap
     max_response_bytes: int = 256 * 1024**2  # cap on the serialized results payload
     output_limit_bytes: int = 1024**2  # per-request stdout/stderr capture cap
@@ -57,3 +63,29 @@ class ServerConfig:
     router_endpoint: str | None = None  # enables outbound gRPC data slots
     node_id: str | None = None
     node_token: str | None = None
+
+
+def check_kill_lease_seconds(
+    kill_lease_seconds: float, termination_grace_seconds: float, sandbox: str
+) -> None:
+    """Reject a kill time limit that is not finite, negative, unsupported, or would
+    end before the kill can have sent SIGKILL.
+
+    0 disables it. A positive limit must exceed twice the SIGTERM-to-SIGKILL grace:
+    a retiring worker's supervisor first allows that long for a clean exit, then
+    SIGTERMs what is left and SIGKILLs it after the grace again. It also needs the
+    supervised (``sandbox="none"``) worker, whose kill can be waited on in steps.
+    """
+    if not math.isfinite(kill_lease_seconds):
+        raise ValueError(f"worker kill lease seconds must be finite, got {kill_lease_seconds}")
+    if kill_lease_seconds < 0:
+        raise ValueError("worker kill lease seconds must be non-negative (0 disables it)")
+    if kill_lease_seconds == 0:
+        return
+    if kill_lease_seconds <= 2 * termination_grace_seconds:
+        raise ValueError(
+            "worker kill lease seconds must exceed twice the worker termination grace "
+            f"seconds ({kill_lease_seconds} <= 2 * {termination_grace_seconds})"
+        )
+    if sandbox != "none":
+        raise ValueError("worker kill lease seconds requires sandbox='none'")

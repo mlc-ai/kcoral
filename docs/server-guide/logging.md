@@ -95,6 +95,31 @@ is being replaced:
 | `crashed` | The worker crashed or could not execute a program | `ERROR` |
 | `dead` | An earlier replacement failed; the next request routed to the worker respawns it first | `WARNING` |
 
+A timed-out request is answered without waiting for its worker: the worker is
+killed and replaced in the background, so the HTTP 504 reply can reach the
+client before the kill finishes. In the log, the worker's `worker_retired` with
+reason `timeout` usually appears just before the request's `request_finished`
+with `http_status` `504`, since the replacement starts first; the kill's own
+events and the replacement's `worker_ready` follow later. Until that
+`worker_ready`, the position is out of service, so a request retried right
+after a 504 may wait for a worker or, when none frees up in time, receive a 503.
+
+With `--worker-kill-lease-seconds`, a kill that runs past the limit is logged
+step by step:
+
+| Event | Meaning | Level |
+| --- | --- | --- |
+| `worker_kill_stalled` | The kill has not finished within the limit; includes `waited_seconds` | `WARNING` |
+| `worker_kill_lease_released` | Every process left in the tree had SIGKILL pending (so none can run user code again, even if stuck in uninterruptible sleep) and the GPU was idle, so the GPU was released while the kill continues; includes `lease_held_ms` | `WARNING` |
+| `worker_kill_finished` | The worker's process tree has exited; includes `elapsed_seconds` since the kill started | `WARNING` |
+
+During shutdown, a replacement whose kill is still stuck after 60 seconds is
+logged as `shutdown_replacement_abandoned`, and shutdown continues without it.
+This cap applies whether or not `--worker-kill-lease-seconds` is set.
+
+If a request's workspace cannot be removed afterwards, `workspace_cleanup_failed`
+records its `path` and the error at `WARNING`; the directory is left behind.
+
 A replacement produces `worker_ready` once initialized. If replacement fails,
 look for `worker_failed` or `worker_replace_failed`, both at `ERROR`. During
 shutdown, `shutdown_started`, `shutdown_waiting`, and `shutdown_complete` show

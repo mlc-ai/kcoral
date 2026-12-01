@@ -11,6 +11,10 @@ _NVML_SUCCESS = 0
 _UUID_BUFFER_SIZE = 96  # NVML_DEVICE_UUID_V2_BUFFER_SIZE
 
 
+class _NVMLUtilization(ctypes.Structure):
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]  # nvmlUtilization_t
+
+
 class _NVMLAPI:
     """The small NVML surface needed to name a GPU by identity."""
 
@@ -20,6 +24,8 @@ class _NVMLAPI:
         self._handle_by_index = library.nvmlDeviceGetHandleByIndex_v2
         self._device_uuid = library.nvmlDeviceGetUUID
         self._device_minor_number = library.nvmlDeviceGetMinorNumber
+        self._utilization_rates = library.nvmlDeviceGetUtilizationRates
+        self._handles: dict[int, ctypes.c_void_p] = {}  # polled once a second while a kill stalls
 
     def device_minor_number(self, gpu_id: int) -> int | None:
         handle = ctypes.c_void_p()
@@ -29,6 +35,18 @@ class _NVMLAPI:
         if self._device_minor_number(handle, ctypes.byref(minor)) != _NVML_SUCCESS:
             return None
         return minor.value
+
+    def kernel_utilization(self, gpu_id: int) -> int | None:
+        handle = self._handles.get(gpu_id)
+        if handle is None:
+            handle = ctypes.c_void_p()
+            if self._handle_by_index(ctypes.c_uint(gpu_id), ctypes.byref(handle)) != _NVML_SUCCESS:
+                return None
+            self._handles[gpu_id] = handle
+        rates = _NVMLUtilization()
+        if self._utilization_rates(handle, ctypes.byref(rates)) != _NVML_SUCCESS:
+            return None
+        return rates.gpu
 
     def device_uuid(self, gpu_id: int) -> str | None:
         handle = ctypes.c_void_p()
@@ -66,6 +84,15 @@ def device_minor_number(gpu_id: int) -> int | None:
     """
     api = _nvml_api()
     return None if api is None else api.device_minor_number(gpu_id)
+
+
+def kernel_utilization(gpu_id: int) -> int | None:
+    """Percent of NVML's last sample period in which any kernel ran on the GPU.
+
+    None if NVML cannot tell, which callers must treat as possibly busy.
+    """
+    api = _nvml_api()
+    return None if api is None else api.kernel_utilization(gpu_id)
 
 
 def uuid_key(value: str | None) -> str | None:

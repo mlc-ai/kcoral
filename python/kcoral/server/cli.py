@@ -10,7 +10,7 @@ import socket
 import sys
 from pathlib import Path
 
-from kcoral.config import ServerConfig
+from kcoral.config import ServerConfig, check_kill_lease_seconds
 
 _DEFAULTS = ServerConfig()
 
@@ -117,6 +117,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="SIGTERM-to-SIGKILL window when killing a hung or crashed worker",
     )
     parser.add_argument(
+        "--worker-kill-lease-seconds",
+        type=float,
+        default=_DEFAULTS.worker_kill_lease_seconds,
+        help="opt-in, --sandbox none only: how long killing a worker may hold its GPU "
+        "before releasing it, once SIGKILL has reached all its processes and the GPU is "
+        "idle; must exceed twice --worker-termination-grace-seconds (default 0: disabled)",
+    )
+    parser.add_argument(
         "--sandbox",
         choices=("none", "bubblewrap"),
         default=_DEFAULTS.sandbox,
@@ -170,6 +178,12 @@ def config_from_args(args: argparse.Namespace) -> ServerConfig:
         raise SystemExit("--router and --node-id must be configured together")
     if args.sandbox_readonly_path and args.sandbox == "none":
         raise SystemExit("--sandbox-readonly-path requires --sandbox bubblewrap")
+    try:
+        check_kill_lease_seconds(
+            args.worker_kill_lease_seconds, args.worker_termination_grace_seconds, args.sandbox
+        )
+    except ValueError as exc:
+        raise SystemExit(f"--worker-kill-lease-seconds: {exc}") from None
     return ServerConfig(
         device=args.device,
         gpus=gpus,
@@ -189,6 +203,7 @@ def config_from_args(args: argparse.Namespace) -> ServerConfig:
         sandbox_readonly_paths=args.sandbox_readonly_path,
         lease_policy=args.lease_policy,
         worker_termination_grace_seconds=args.worker_termination_grace_seconds,
+        worker_kill_lease_seconds=args.worker_kill_lease_seconds,
         max_request_bytes=args.max_request_bytes,
         max_response_bytes=args.max_response_bytes,
         output_limit_bytes=args.output_limit_bytes,

@@ -86,6 +86,52 @@ def _descendants(pid: int) -> set[int]:
     return found
 
 
+_SIGKILL_BIT = 1 << (signal.SIGKILL - 1)
+
+
+def _pending_signals(status: str, field: str) -> int:
+    for line in status.splitlines():
+        if line.startswith(field):
+            return int(line.split()[1], 16)
+    return 0
+
+
+def _past_user_code(pid: int, proc: Path = Path("/proc")) -> bool:
+    """Whether no thread of ``pid`` can run user code again.
+
+    A process qualifies when SIGKILL is pending for the whole thread group
+    (``ShdPnd``), or when every thread has exited or has SIGKILL pending itself.
+    Each thread is read on its own: ``/proc/<pid>/stat`` describes only the main
+    thread, and a CUDA process can launch work from any other. Uninterruptible
+    sleep (``D``) alone does not qualify, since a thread can leave it and go on.
+    A process that has exited since it was listed qualifies.
+    """
+    try:
+        if _pending_signals((proc / str(pid) / "status").read_text(), "ShdPnd:") & _SIGKILL_BIT:
+            return True
+        threads = list((proc / str(pid) / "task").iterdir())
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    for thread in threads:
+        try:
+            stat = (thread / "stat").read_text()
+            status = (thread / "status").read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # this thread exited since it was listed
+        if stat.rpartition(")")[2].split()[0] in ("Z", "X", "x"):
+            continue
+        if not _pending_signals(status, "SigPnd:") & _SIGKILL_BIT:
+            return False
+    return True
+
+
+def _killed_or_uninterruptible(pid: int) -> bool:
+    """Whether no descendant of ``pid`` can run user code again: each has exited
+    or has SIGKILL pending (see :func:`_past_user_code`). Such a tree can launch
+    no new GPU work, even if some of it is stuck in uninterruptible sleep."""
+    return all(_past_user_code(child) for child in _descendants(pid))
+
+
 def _pidfd_open(pid: int) -> int:
     native = getattr(os, "pidfd_open", None)
     if native is not None:

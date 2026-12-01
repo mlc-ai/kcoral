@@ -197,6 +197,31 @@ def test_disk_cache_default_uses_only_absolute_xdg_cache_home(
     assert ServerConfig().disk_cache_dir == expected / "kcoral" / "files"
 
 
+def test_worker_kill_lease_seconds_is_opt_in_and_validated():
+    assert parse([]).worker_kill_lease_seconds == 0
+    config = parse(["--sandbox", "none", "--worker-kill-lease-seconds", "30"])
+    assert config.worker_kill_lease_seconds == 30
+    assert parse(["--sandbox", "none", "--worker-kill-lease-seconds", "10.5"])
+    for argv in (
+        ["--sandbox", "none", "--worker-kill-lease-seconds", "-1"],
+        ["--sandbox", "none", "--worker-kill-lease-seconds", "nan"],
+        ["--sandbox", "none", "--worker-kill-lease-seconds", "inf"],
+        # not past twice the SIGTERM-to-SIGKILL grace (5 s by default)
+        ["--sandbox", "none", "--worker-kill-lease-seconds", "10"],
+        [
+            "--sandbox",
+            "none",
+            "--worker-termination-grace-seconds",
+            "40",
+            "--worker-kill-lease-seconds",
+            "30",
+        ],
+        ["--sandbox", "bubblewrap", "--worker-kill-lease-seconds", "30"],
+    ):
+        with pytest.raises(SystemExit, match="--worker-kill-lease-seconds"):
+            parse(argv)
+
+
 def test_lease_policy():
     assert parse([]).lease_policy == "fifo"
     with pytest.raises(SystemExit):

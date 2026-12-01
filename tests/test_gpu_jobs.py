@@ -151,8 +151,10 @@ def main(path):
         assert result.execution.status == "FAILED"
         assert "background processes" in result.execution.error["message"]
     assert marker.exists()
-    assert not Path(f"/proc/{marker.read_text()}").exists()
-    recovered = pool.submit(build("def main(): return 42"), timeout=5)
+    # A timeout is answered before its worker's kill, which reaps the tree just after.
+    wait_for(lambda: not Path(f"/proc/{marker.read_text()}").exists())
+    # A timed-out worker is replaced in the background; wait for it.
+    recovered = pool.submit(build("def main(): return 42"), timeout=5, worker_wait_timeout=30)
     assert recovered.execution.status == "COMPLETED"
 
 

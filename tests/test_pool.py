@@ -91,6 +91,7 @@ def test_cpu_timeout_respawns_without_a_gpu():
     try:
         with pytest.raises(WorkerTimeout) as exc_info:
             pool.submit(prog(*harness_call("sleep", "sleep", [2.0])), timeout=0.2)
+        settled(pool)  # the timed-out worker is replaced in the background
         recovered = pool.submit(successful_program(), timeout=10)
     finally:
         pool.shutdown()
@@ -121,6 +122,8 @@ def test_timeout_removes_the_parent_owned_request_workspace(pool, tmp_path):
 
     workspace = marker.read_text()
     assert os.path.basename(workspace).startswith("kcoral-program-")
+    # The timeout is answered first; the replacement removes it after the kill.
+    settled(pool)
     assert not os.path.exists(workspace)
 
 
@@ -412,6 +415,7 @@ def test_timeout_kills_and_replaces_worker(pool):
     with pytest.raises(WorkerTimeout) as exc_info:
         pool.submit(prog(*harness_call("s", "sleep", [5.0])), timeout=0.5)
     assert exc_info.value.gpu_id == 0 and exc_info.value.elapsed_ms >= 500
+    settled(pool)  # the timed-out worker is replaced in the background
     assert pool.submit(successful_program(), timeout=10).execution.status == "COMPLETED"
 
 
@@ -576,6 +580,7 @@ def test_killing_a_worker_frees_the_gpu_it_held(shared_gpu_pool):
     does it - otherwise that GPU would be stranded for good."""
     with pytest.raises(WorkerTimeout):
         shared_gpu_pool.submit(prog(*harness_call("s", "sleep", [10.0])), timeout=0.5)
+    settled(shared_gpu_pool)  # the kill runs after the timeout is answered
     assert shared_gpu_pool.health()["gpus"] == [{"gpu_id": 0, "lease_depth": 0}]
     # The other worker can still reach the GPU.
     assert shared_gpu_pool.submit(successful_program(), timeout=10).execution.status == "COMPLETED"
@@ -952,3 +957,152 @@ def test_large_input_failures_do_not_leak_parent_fds(memfd_worker, failure, monk
     assert memfd_worker.pid != pid
     check_result(memfd_worker, data, 3 * len(data))
     assert fd_count() == before
+
+
+# --- timeouts answered before the kill; kills that stall ----------------------
+
+IGNORES_SIGTERM = (
+    "import signal, time\n"
+    "def main():\n"
+    "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "    time.sleep(30)\n"
+)
+
+
+def test_timeout_is_answered_before_the_slow_kill_and_replacement():
+    pool = WorkerPool(
+        [0],
+        fake_runtime_factory,
+        sandbox="none",
+        max_requests_per_worker=0,
+        termination_grace_seconds=3.0,
+    )
+    try:
+        program = prog(
+            Upload("module", "module", source=IGNORES_SIGTERM),
+            GetFunction("fn", Ref("module"), "main"),
+            Run("call", Ref("fn"), []),
+        )
+        started = time.monotonic()
+        with pytest.raises(WorkerTimeout):
+            pool.submit(program, timeout=0.5)
+        # The kill alone waits out the 3 s SIGTERM grace; the answer does not.
+        assert time.monotonic() - started < 2.5
+        assert pool.load()["request_capacity"] == 0  # out of service until replaced
+        settled(pool)
+        assert pool.load()["request_capacity"] == 1
+        assert pool.submit(successful_program(), timeout=10).execution.status == "COMPLETED"
+    finally:
+        pool.shutdown()
+
+
+def _stalled_worker(monkeypatch, leases, utilization, timed_out_kills, tree_killed=True):
+    """A worker whose kill reports a live tree ``timed_out_kills`` times."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(worker_module, "_STALLED_KILL_POLL_SECONDS", 0.0)
+    monkeypatch.setattr(worker_module.nvml, "kernel_utilization", lambda gpu: utilization)
+    monkeypatch.setattr(worker_module, "_killed_or_uninterruptible", lambda pid: tree_killed)
+    worker = object.__new__(Worker)
+    worker.gpu_id = 0
+    worker._gpu_ids = (0,)
+    worker._proc = SimpleNamespace(is_alive=lambda: True, pid=12345)
+    worker._kill_lease_seconds = 30.0  # the fake kill below decides when it "expires"
+    emitted = []
+    worker._events = SimpleNamespace(emit=lambda event, **fields: emitted.append(event))
+    held_during_kill = []
+
+    def kill(timeout=None):
+        held_during_kill.append(leases._holder[0] is worker)
+        if timeout is None:
+            return True  # an untimed wait returns once the tree has exited
+        if len(held_during_kill) > timed_out_kills:
+            return True
+        return False
+
+    worker._kill = kill
+    return worker, emitted, held_during_kill
+
+
+def test_a_stalled_kill_releases_an_idle_gpu_and_finishes_off_lease(monkeypatch):
+    leases = GPULeases([0])
+    worker, emitted, held = _stalled_worker(monkeypatch, leases, 0, timed_out_kills=100)
+
+    worker._kill_with_gpu_lease(leases)
+
+    # Released after three idle polls; the final, untimed wait ran without the GPU.
+    assert held[: worker_module._STALLED_KILL_IDLE_POLLS + 1] == [True] * (
+        worker_module._STALLED_KILL_IDLE_POLLS + 1
+    )
+    assert held[-1] is False
+    assert emitted == ["worker_kill_stalled", "worker_kill_lease_released", "worker_kill_finished"]
+    assert leases.depth(0) == 0
+
+
+@pytest.mark.parametrize(
+    "utilization, tree_killed",
+    [
+        (40, True),  # a kernel is running
+        (None, True),  # NVML cannot say
+        (0, False),  # idle, but a process SIGKILL has not reached could still launch work
+    ],
+)
+def test_a_stalled_kill_keeps_a_gpu_that_may_still_be_used(monkeypatch, utilization, tree_killed):
+    leases = GPULeases([0])
+    worker, emitted, held = _stalled_worker(
+        monkeypatch, leases, utilization, timed_out_kills=10, tree_killed=tree_killed
+    )
+
+    worker._kill_with_gpu_lease(leases)
+
+    assert held == [True] * 11
+    assert emitted == ["worker_kill_stalled", "worker_kill_finished"]
+    assert leases.depth(0) == 0
+
+
+def test_shutdown_during_a_deferred_timeout_kills_and_frees_the_gpu():
+    """The timed-out worker holds the lease while a second request waits on it.
+    Shutting down must still kill it under that lease and abandon the lease, or
+    the waiter - and with it shutdown - blocks for good."""
+    pool = WorkerPool(
+        [0],
+        fake_runtime_factory,
+        sandbox="none",
+        workers_per_gpu=2,
+        max_requests_per_worker=0,
+        termination_grace_seconds=0.1,
+    )
+    results: dict[str, object] = {}
+    sleep = prog(*harness_call("s", "sleep", [30.0]))
+    try:
+        pids = {worker.pid for worker in pool._workers}
+        first = threading.Thread(
+            target=lambda: results.setdefault("first", _capture(pool.submit, sleep, 1.0))
+        )
+        first.start()
+        wait_until(lambda: pool._leases.depth(0) == 1)
+        second = threading.Thread(
+            target=lambda: results.setdefault("second", _capture(pool.submit, sleep, 1.0))
+        )
+        second.start()
+        wait_until(lambda: pool._leases.depth(0) == 2)
+        pool.begin_shutdown()  # closing before the first request's timeout fires
+        first.join(timeout=10), second.join(timeout=10)
+        assert not first.is_alive() and not second.is_alive()
+        assert isinstance(results["first"], WorkerTimeout)
+        assert isinstance(results["second"], WorkerTimeout)
+        done = threading.Thread(target=pool.shutdown)
+        done.start()
+        done.join(timeout=20)
+        assert not done.is_alive(), "shutdown hung on the deferred kill"
+        assert pool._leases.depth(0) == 0
+        assert all(not os.path.exists(f"/proc/{pid}") for pid in pids)
+    finally:
+        pool.shutdown()
+
+
+def _capture(fn, *args):
+    try:
+        return fn(*args)
+    except Exception as exc:
+        return exc

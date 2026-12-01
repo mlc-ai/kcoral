@@ -28,6 +28,7 @@ from dataclasses import dataclass, replace
 from multiprocessing.connection import wait
 from pathlib import Path
 
+from kcoral.config import check_kill_lease_seconds
 from kcoral.runtime.engine import execute, read_captured_output
 from kcoral.runtime.gpu import GPURuntime
 from kcoral.runtime.lease import GPULeases, GPUUnavailable, LeaseClient, NoopLease, NoopLeases
@@ -39,6 +40,7 @@ from kcoral.support.platform import (
     _children,
     _drain_children,
     _enable_child_subreaper,
+    _killed_or_uninterruptible,
     _terminate_process_tree,
     _wait_for_tree_exit,
 )
@@ -59,6 +61,11 @@ RETIRE_REASON_LEVEL = {
     "dead": "WARNING",  # the failed respawn before it was already logged at ERROR
 }
 _CANCEL_POLL_SECONDS = 0.1
+# A kill that outlasts its time limit keeps the GPU until SIGKILL has reached its
+# whole tree and NVML has seen no kernel running for this many consecutive polls,
+# one poll per this many seconds.
+_STALLED_KILL_POLL_SECONDS = 1.0
+_STALLED_KILL_IDLE_POLLS = 3
 
 
 @dataclass
@@ -344,7 +351,15 @@ class RequestCancelled(Exception):
 
 
 class WorkerTimeout(Exception):
+    """The program ran past its deadline.
+
+    ``replace_reason`` set means the worker was left running: answer the request
+    now and kill and replace the worker afterwards, via :meth:`Worker.replace`,
+    which holds the GPU lease through the kill. The pool does this in the background.
+    """
+
     worker_id: str | None = None
+    replace_reason: str | None = None
     gpu_id: int | None = None
     queue_ms: float | None = None
     elapsed_ms: float | None = None
@@ -373,6 +388,7 @@ class Worker:
         termination_grace_seconds: float = 5.0,
         max_requests: int = 1,
         index: int = 0,
+        kill_lease_seconds: float = 0.0,
         events: EventLogger | None = None,
         capture_dir: str | None = None,
         sandbox: str = "bubblewrap",
@@ -399,6 +415,9 @@ class Worker:
         self._factory = runtime_factory
         self._spawn_timeout = spawn_timeout
         self._termination_grace_seconds = termination_grace_seconds
+        # 0: a kill holds the GPU lease until the worker's whole tree has exited.
+        check_kill_lease_seconds(kill_lease_seconds, termination_grace_seconds, sandbox)
+        self._kill_lease_seconds = kill_lease_seconds
         self._max_requests = max_requests
         self._capture_dir = capture_dir
         self._sandbox_mode = sandbox
@@ -473,6 +492,7 @@ class Worker:
             self._conn = parent
             self._control = None
             self._exit_status = None
+            self._finish_sent = self._terminate_sent = False
             try:
                 if self._sandbox_mode == "bubblewrap":
                     self._sandbox = sandboxing.Sandbox(self._sandbox_readonly_paths)
@@ -610,9 +630,12 @@ class Worker:
         timeout: float,
         leases: GPULeases | NoopLeases,
         cancelled: threading.Event | None = None,
+        defer_timeout_replacement: bool = False,
     ) -> WorkerResult:
         """Run a program, servicing its lease requests; kill+respawn on timeout,
-        crash or ``cancelled``, then raise. A poisoned context is respawned after
+        crash or ``cancelled``, then raise. With ``defer_timeout_replacement`` a
+        timeout raises at once and leaves the kill and respawn to the caller
+        (see :class:`WorkerTimeout`). A poisoned context is respawned after
         preserving its outcome. Returns the execution outcome, lease timings, and
         retirement reason.
 
@@ -635,7 +658,12 @@ class Worker:
                 self._abandon_and_respawn(leases, "sandbox_cleanup")
                 raise WorkerCrashed(f"cannot prepare sandbox workspace: {exc}") from exc
             result = self._run_in_workspace(
-                program, timeout, leases, sandboxing.WORKSPACE, cancelled
+                program,
+                timeout,
+                leases,
+                sandboxing.WORKSPACE,
+                cancelled,
+                defer_timeout_replacement,
             )
             if result.retire_reason is None:
                 try:
@@ -646,8 +674,22 @@ class Worker:
                     result.lease_held_ms += held_ms
                     result.retire_reason = "sandbox_cleanup"
             return result
-        with tempfile.TemporaryDirectory(prefix="kcoral-program-") as workspace_dir:
-            return self._run_in_workspace(program, timeout, leases, workspace_dir, cancelled)
+        workspace: tempfile.TemporaryDirectory | None = tempfile.TemporaryDirectory(
+            prefix="kcoral-program-"
+        )
+        try:
+            return self._run_in_workspace(
+                program, timeout, leases, workspace.name, cancelled, defer_timeout_replacement
+            )
+        except WorkerTimeout as exc:
+            if exc.replace_reason is not None:
+                # The worker is still alive until its replacement kills it, and
+                # may still write here; the replacement removes it after the kill.
+                self._stale_workspace, workspace = workspace, None
+            raise
+        finally:
+            if workspace is not None:
+                self._remove_workspace(workspace)
 
     def _run_in_workspace(
         self,
@@ -656,6 +698,7 @@ class Worker:
         leases: GPULeases | NoopLeases,
         workspace_dir: str,
         cancelled: threading.Event | None = None,
+        defer_timeout_replacement: bool = False,
     ) -> WorkerResult:
         """Worker protocol loop for a program whose workspace already exists.
 
@@ -687,7 +730,7 @@ class Worker:
                     )
                     timed_out.worker_id = self.worker_id
                     timed_out.output_tail = self._output_tail()  # before the kill removes it
-                    self._abandon_and_respawn(leases, "timeout")
+                    self._time_out(timed_out, leases, defer_timeout_replacement)
                     raise timed_out
                 remaining -= time.monotonic() - waited_from
                 message = self._conn.recv()
@@ -712,8 +755,13 @@ class Worker:
                         # the execution deadline and wait for the complete process tree.
                         status = self._wait_for_exit(max(0, remaining))
                         if status is None:
-                            self._abandon_and_respawn(leases, "timeout")
-                            raise WorkerTimeout("worker teardown exceeded the execution timeout")
+                            if held_since is not None:
+                                lease_held_ms += (time.monotonic() - held_since) * 1000
+                            timed_out = WorkerTimeout(
+                                "worker teardown exceeded the execution timeout"
+                            )
+                            self._time_out(timed_out, leases, defer_timeout_replacement)
+                            raise timed_out
                         if (
                             status["orphaned"]
                             or message.get("__sandbox_children__", False)
@@ -793,6 +841,20 @@ class Worker:
             self._abandon_and_respawn(leases, "crashed")
             raise crash from exc
 
+    def _time_out(
+        self, timed_out: WorkerTimeout, leases: GPULeases | NoopLeases, defer: bool
+    ) -> None:
+        """Replace this worker now, or leave it running for the caller to replace.
+
+        Deferring answers the request at once. The deferred replacement still
+        kills this worker under the GPU lease, which it may hold now, so nothing
+        else runs beside it.
+        """
+        if defer:
+            timed_out.replace_reason = "timeout"
+        else:
+            self._abandon_and_respawn(leases, "timeout")
+
     def _await_response(self, timeout: float, cancelled: threading.Event | None) -> bool:
         """:meth:`_poll_response` that also returns False once ``cancelled`` is set."""
         if cancelled is None:
@@ -842,11 +904,22 @@ class Worker:
             pid=self.pid,
             reason=reason,
         )
+        # Until a replacement initializes, see run. Set before the kill, so a kill
+        # that fails also leaves the seat to be revived rather than reused.
+        self._respawn_failed = True
         self._kill_with_gpu_lease(leases)
         leases.abandon(self._lease_key, self)
+        try:
+            self._respawn(leases)
+        finally:
+            # After the respawn: removing files on a stalled disk can block, and
+            # the seat should not wait for that.
+            self._remove_stale_workspace()
+
+    def _respawn(self, leases: GPULeases | NoopLeases) -> None:
+        """Start the killed worker's replacement: prepare off-lease, initialize under it."""
         if getattr(self, "_closing", None) is not None and self._closing.is_set():
             return
-        self._respawn_failed = True  # until a replacement initializes; see run
         try:
             self._start_process()
             with leases.initialization(self.gpu_id):
@@ -886,14 +959,103 @@ class Worker:
             leases.quarantine(self.gpu_ids)
             wait_ms = 0.0
         started = time.monotonic()
+        limit = getattr(self, "_kill_lease_seconds", 0.0)
         try:
-            self._kill()
+            if not limit:
+                self._kill()
+                held_ms = (time.monotonic() - started) * 1000
+            elif self._kill(timeout=limit):
+                held_ms = (time.monotonic() - started) * 1000
+            else:
+                held_ms = self._finish_stalled_kill(leases, started)
         except WorkerCleanupError:
             leases.quarantine(self.gpu_ids)
             raise
-        held_ms = (time.monotonic() - started) * 1000
-        leases.release(self._lease_key, self)
+        except Exception as exc:
+            # Whatever failed, the tree's exit is unconfirmed and it may still hold
+            # the GPU: never hand that device to another request.
+            leases.quarantine(self.gpu_ids)
+            raise WorkerCleanupError(f"worker kill failed: {type(exc).__name__}: {exc}") from exc
+        leases.release(self._lease_key, self)  # a no-op if the stalled kill released it
         return wait_ms, held_ms
+
+    def _finish_stalled_kill(self, leases: GPULeases | NoopLeases, started: float) -> float:
+        """Finish a kill that outlasted ``kill_lease_seconds``; return ms the lease was held.
+
+        A process stuck in uninterruptible sleep (for example on a stalled disk)
+        cannot exit, and holding the GPU for it stops every other worker. Release
+        the lease only when the tree can no longer start GPU work - every survivor
+        has SIGKILL pending, whatever state its threads are in - and NVML has seen
+        no kernel running for several polls in a row; then wait for the tree
+        off-lease. This seat stays out of service until then, since its
+        replacement starts only after the kill returns.
+        """
+        self._events.emit(
+            "worker_kill_stalled",
+            level="WARNING",
+            worker_id=self.worker_id,
+            gpu_id=self.gpu_id,
+            generation=self.generation,
+            pid=self.pid,
+            waited_seconds=round(time.monotonic() - started, 3),
+        )
+        idle_polls = 0
+        while not self._kill(timeout=_STALLED_KILL_POLL_SECONDS):
+            idle = _killed_or_uninterruptible(self._proc.pid) and all(
+                nvml.kernel_utilization(gpu) == 0 for gpu in self.gpu_ids
+            )
+            idle_polls = idle_polls + 1 if idle else 0
+            if idle_polls < _STALLED_KILL_IDLE_POLLS:
+                continue
+            held_ms = (time.monotonic() - started) * 1000
+            leases.release(self._lease_key, self)
+            self._events.emit(
+                "worker_kill_lease_released",
+                level="WARNING",
+                worker_id=self.worker_id,
+                gpu_id=self.gpu_id,
+                generation=self.generation,
+                pid=self.pid,
+                lease_held_ms=held_ms,
+            )
+            self._kill()
+            self._emit_kill_finished(started)
+            return held_ms
+        self._emit_kill_finished(started)
+        return (time.monotonic() - started) * 1000
+
+    def _emit_kill_finished(self, started: float) -> None:
+        self._events.emit(
+            "worker_kill_finished",
+            level="WARNING",
+            worker_id=self.worker_id,
+            gpu_id=self.gpu_id,
+            generation=self.generation,
+            pid=self.pid,
+            elapsed_seconds=round(time.monotonic() - started, 3),
+        )
+
+    def _remove_stale_workspace(self) -> None:
+        """Remove the workspace a timed-out request left to this kill."""
+        stale = getattr(self, "_stale_workspace", None)
+        if stale is not None:
+            self._stale_workspace = None
+            self._remove_workspace(stale)
+
+    def _remove_workspace(self, workspace: tempfile.TemporaryDirectory) -> None:
+        """Remove a request's workspace; a failure is logged, not raised, since the
+        request's own outcome is already decided."""
+        try:
+            workspace.cleanup()
+        except OSError as exc:
+            self._events.emit(
+                "workspace_cleanup_failed",
+                level="WARNING",
+                worker_id=self.worker_id,
+                gpu_id=self.gpu_id,
+                path=workspace.name,
+                error=f"{type(exc).__name__}: {exc}",
+            )
 
     def _description(self) -> str:
         return "CPU worker" if self.gpu_id is None else f"worker on GPUs {self.gpu_ids}"
@@ -913,7 +1075,10 @@ class Worker:
             self._exit_status = {"exitcode": self._proc.exitcode, "orphaned": False}
             return self._exit_status
         deadline = None if timeout is None else time.monotonic() + timeout
-        if self._exit_status is None:
+        if self._exit_status is None and not getattr(self, "_finish_sent", False):
+            # Once per process: a stalled kill calls this repeatedly, and unread
+            # commands would eventually fill the pipe and block this send.
+            self._finish_sent = True
             try:
                 # A retiring request still owns its devices. Permit natural
                 # exit followed by descendant cleanup under that same lease.
@@ -939,17 +1104,22 @@ class Worker:
             self._proc.join()
         return self._exit_status
 
-    def _kill(self) -> None:
+    def _kill(self, timeout: float | None = None) -> bool:
+        """Kill the worker and its tree. False if a supervised tree is still
+        draining after ``timeout`` seconds; call again to keep waiting."""
         if getattr(self, "_control", None) is not None:
             if self._proc.pid is not None and self._exit_status is None:
-                try:
-                    self._control.send("terminate")
-                except _WORKER_PIPE_FAILURES:
-                    pass  # A completed supervisor may already have sent its acknowledgement.
-                self._wait_for_exit()
+                if not getattr(self, "_terminate_sent", False):
+                    self._terminate_sent = True
+                    try:
+                        self._control.send("terminate")
+                    except _WORKER_PIPE_FAILURES:
+                        pass  # A completed supervisor may already have sent its acknowledgement.
+                if self._wait_for_exit(timeout) is None:
+                    return False
             self._conn.close()
             self._control.close()
-            return
+            return True
         process = getattr(self, "_proc", None)
         sandbox = getattr(self, "_sandbox", None)
         try:
@@ -971,6 +1141,7 @@ class Worker:
                 sandbox.close()
             except OSError as exc:
                 self._log_failure("sandbox_cleanup", exc)
+        return True
 
     def close(self) -> None:
         try:
@@ -978,6 +1149,7 @@ class Worker:
         except Exception:
             pass
         self._kill()
+        self._remove_stale_workspace()
 
 
 def _supervise_worker(control, conn, device, factory, max_requests, capture_dir, grace):

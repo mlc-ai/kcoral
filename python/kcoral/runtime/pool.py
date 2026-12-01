@@ -2,9 +2,10 @@
 
 `submit` blocks (call it from a thread), acquires an idle worker, runs the
 program, and returns a :class:`SubmitOutcome` - the execution outcome, the
-worker's optional GPU id, and the queue/execution/lease timings. The worker
-returns to the idle set respawned already if it crashed or timed out; the raised
-:class:`WorkerTimeout` / :class:`WorkerCrashed` carries the same attribution
+worker's optional GPU id, and the queue/execution/lease timings. A crashed
+worker returns to the idle set respawned already; a timed-out one is killed and
+respawned in the background, so the timeout is answered without waiting for
+that. The raised :class:`WorkerTimeout` / :class:`WorkerCrashed` carries the same attribution
 (``gpu_id``, ``queue_ms``, ``elapsed_ms``). When no worker becomes free within
 ``worker_wait_timeout`` it raises :class:`PoolBusy` (the front-end maps that to
 HTTP 503).
@@ -25,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+from kcoral.config import check_kill_lease_seconds
 from kcoral.runtime.lease import GPULeases, GPUUnavailable, LeasePolicy, NoopLeases, Ticket
 from kcoral.runtime.worker import (
     RequestCancelled,
@@ -34,6 +36,10 @@ from kcoral.runtime.worker import (
     WorkerTimeout,
 )
 from kcoral.server.events import EventLogger
+
+# How long shutdown waits for background replacements (and the kills they run)
+# before it gives up on them; a kill stuck on an unkillable process may never end.
+_SHUTDOWN_REPLACEMENT_WAIT_SECONDS = 60.0
 
 
 class IdleWorkers:
@@ -161,6 +167,7 @@ class WorkerPool:
         gpus: list[int],
         runtime_factory: Callable,
         termination_grace_seconds: float = 5.0,
+        kill_lease_seconds: float = 0.0,
         workers_per_gpu: int = 1,
         max_requests_per_worker: int = 1,
         cpu_workers: int | None = None,
@@ -175,12 +182,14 @@ class WorkerPool:
             raise ValueError(f"workers_per_gpu must be at least 1, got {workers_per_gpu}")
         if cpu_workers is not None and cpu_workers < 1:
             raise ValueError(f"cpu_workers must be at least 1, got {cpu_workers}")
+        check_kill_lease_seconds(kill_lease_seconds, termination_grace_seconds, sandbox)
         if gpus and cpu_workers is not None:
             raise ValueError("a worker pool cannot mix CPU and GPU workers")
         if not gpus and cpu_workers is None:
             raise ValueError("a GPU worker pool needs at least one GPU")
         self._factory = runtime_factory
         self._termination_grace_seconds = termination_grace_seconds
+        self._kill_lease_seconds = kill_lease_seconds
         self._events = events or EventLogger(None)
         capture_dir = self._events.subdir("output")
         # (device, index) pairs: the index names a worker within its device, so a
@@ -204,6 +213,7 @@ class WorkerPool:
                         device,
                         runtime_factory,
                         termination_grace_seconds=termination_grace_seconds,
+                        kill_lease_seconds=kill_lease_seconds,
                         max_requests=max_requests_per_worker,
                         index=index,
                         events=self._events,
@@ -260,6 +270,7 @@ class WorkerPool:
         run_started = time.monotonic()
         retire_reason = None
         cleanup_failed = False
+        kill_pending = False  # the worker is still running; its replacement kills it
         slot = worker
         gpu_ids = ()
         initial_wait_ms = initial_held_ms = 0.0
@@ -284,6 +295,7 @@ class WorkerPool:
                         self._factory,
                         max_requests=1,
                         termination_grace_seconds=self._termination_grace_seconds,
+                        kill_lease_seconds=self._kill_lease_seconds,
                         events=self._events,
                         capture_dir=slot._capture_dir,
                         sandbox=slot._sandbox_mode,
@@ -316,7 +328,9 @@ class WorkerPool:
                 pid=worker.pid,
                 queue_ms=queue_ms,
             )
-            result = worker.run(program, timeout, self._leases, cancelled)
+            # Defer a timed-out worker's kill and respawn to a background replacement,
+            # unless it is transient: the finally below kills that one either way.
+            result = worker.run(program, timeout, self._leases, cancelled, worker is slot)
             retire_reason = result.retire_reason
             return SubmitOutcome(
                 result.execution,
@@ -338,6 +352,9 @@ class WorkerPool:
         except GPUUnavailable as exc:
             raise PoolBusy(str(exc), queue_ms) from exc
         except (WorkerTimeout, WorkerCrashed) as exc:
+            replace_reason = getattr(exc, "replace_reason", None)
+            if replace_reason is not None:
+                retire_reason, kill_pending = replace_reason, True
             exc.worker_id = worker.worker_id
             exc.gpu_id = worker.gpu_id
             exc.gpu_ids = gpu_ids
@@ -359,12 +376,15 @@ class WorkerPool:
                 self.begin_shutdown()
                 raise
             finally:
-                self._leases.abandon(worker._lease_key, worker)
+                if not kill_pending:
+                    # Otherwise the worker may still hold the lease with a kernel
+                    # running; its replacement kills it under that lease first.
+                    self._leases.abandon(worker._lease_key, worker)
                 worker.request_id = slot.request_id = None
                 worker.client = slot.client = None
                 try:
                     if worker is slot:
-                        self._release_or_replace(slot, retire_reason)
+                        self._release_or_replace(slot, retire_reason, kill_pending)
                     else:
                         self._idle.release(slot)
                 finally:
@@ -384,19 +404,24 @@ class WorkerPool:
         holder = holders.pop() if len(holders) == 1 else None
         return None if holder == request_id else holder  # its own release may reach us late
 
-    def _release_or_replace(self, worker: Worker, retire_reason: str | None) -> None:
+    def _release_or_replace(
+        self, worker: Worker, retire_reason: str | None, kill_pending: bool = False
+    ) -> None:
         """Hand the worker back, replacing its process first if it retired.
 
-        A retired worker has already exited, so it stays out of the idle set until
-        its replacement is ready. Building it on its own thread keeps it out of the
-        answered request's timings; a crash or timeout respawned in place already.
+        A retired worker stays out of the idle set until its replacement is ready.
+        Building it on its own thread keeps it out of the answered request's
+        timings. A timed-out worker is still running: the replacement kills it
+        first, under the GPU lease. A crash respawned in place already. Shutting
+        down skips the respawn, but never the kill of a worker left running: it
+        may hold the GPU lease that a draining request is waiting for.
         """
         with self._condition:
-            if retire_reason is None or self._closing.is_set():
+            if retire_reason is None or (self._closing.is_set() and not kill_pending):
                 self._idle.release(worker)
                 return
             thread = threading.Thread(
-                target=self._replace, args=(worker, retire_reason), daemon=True
+                target=self._replace, args=(worker, retire_reason, kill_pending), daemon=True
             )
             with self._replacing_lock:
                 self._replacing[thread] = worker
@@ -407,12 +432,13 @@ class WorkerPool:
                 with self._replacing_lock:
                     self._replacing.pop(thread, None)
         # This fallback remains tracked by the active submit.
-        self._replace(worker, retire_reason)
+        self._replace(worker, retire_reason, kill_pending)
 
-    def _replace(self, worker: Worker, reason: str) -> None:
+    def _replace(self, worker: Worker, reason: str, kill_pending: bool = False) -> None:
         try:
-            if self._closing.is_set():
+            if self._closing.is_set() and not kill_pending:
                 return
+            # A closing worker is killed under the lease and not respawned.
             worker.replace(self._leases, reason)
         except Exception as exc:
             if isinstance(exc, WorkerCleanupError):
@@ -533,11 +559,25 @@ class WorkerPool:
                 while self._active:
                     self._condition.wait()
             with self._replacing_lock:
-                replacing = list(self._replacing)
-            for thread in replacing:
-                thread.join()
+                replacing = dict(self._replacing)
+            deadline = time.monotonic() + _SHUTDOWN_REPLACEMENT_WAIT_SECONDS
+            abandoned = set()
+            for thread, worker in replacing.items():
+                thread.join(max(0.0, deadline - time.monotonic()))
+                if thread.is_alive():
+                    # Its kill is stuck; closing the worker would wait on it too.
+                    # The daemon thread and the worker's supervisor outlive us.
+                    abandoned.add(worker)
+                    self._events.emit(
+                        "shutdown_replacement_abandoned",
+                        level="WARNING",
+                        worker_id=worker.worker_id,
+                        gpu_id=worker.gpu_id,
+                        pid=worker.pid,
+                    )
             for worker in self._workers:
-                worker.close()
+                if worker not in abandoned:
+                    worker.close()
             for worker in list(self._transient_workers):
                 worker.close()
                 self._transient_workers.remove(worker)
