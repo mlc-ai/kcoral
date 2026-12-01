@@ -241,6 +241,7 @@
 <ul>
 <li class="toctree-l1"><a class="reference internal" href="remote-functions.html">Remote functions</a></li>
 <li class="toctree-l1"><a class="reference internal" href="writing-a-program.html">Write a client program</a></li>
+<li class="toctree-l1"><a class="reference internal" href="async-api.html">Async API</a></li>
 <li class="toctree-l1"><a class="reference internal" href="builtin-cli-tools.html">Builtin CLI Tools</a></li>
 <li class="toctree-l1"><a class="reference internal" href="tool-calls.html">Tool Calling and MCP Server</a></li>
 </ul>
@@ -327,10 +328,12 @@
         <article role="main" id="furo-main-content">
           <section id="kcoral-protocol">
 <h1>KCoral Protocol<a class="headerlink" href="#kcoral-protocol" title="Link to this heading">¶</a></h1>
-<p>KCoral exposes two client HTTP endpoints. A program is an ordered list of
+<p>A direct server exposes two client HTTP endpoints. A program is an ordered list of
 instructions, executed in one request with no persistent session handles.
 This page describes a direct server. The <a class="reference internal" href="../server-guide/router.html"><span class="std std-doc">Router</span></a> preserves
 the execution protocol while adding node selection and routing metadata.</p>
+<p>For the Router’s durable submission and polling endpoints, see the
+<a class="reference internal" href="async-api.html"><span class="std std-doc">Async API</span></a>.</p>
 <section id="endpoints">
 <h2>Endpoints<a class="headerlink" href="#endpoints" title="Link to this heading">¶</a></h2>
 <section id="post-execute">
@@ -1612,7 +1615,7 @@ The same upload/get_function/run shape supports GPU harnesses and compiler tools
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=7ef6d4ea"></script>
+</div><script src="../_static/documentation_options.js?v=eb506a5c"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
