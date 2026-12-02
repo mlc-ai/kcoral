@@ -455,6 +455,7 @@ A hit in one category does not generally guarantee a hit in the other.
 | 400 | `status: ERROR` | Malformed request or program, including duplicate JSON keys and NaN/Infinity |
 | 413 | `status: ERROR` | Request body exceeds the server's size limit |
 | 503 | `status: ERROR` | No worker is available; includes `Retry-After` |
+| 503 | `status: ERROR`, `error.kind: disk_full` | The server's disk is full; includes `Retry-After` for a full disk, but not for an exceeded quota, which may not clear without an operator |
 | 504 | `status: ERROR`, `error.kind: timeout` | Execution timed out |
 | 500 | `status: ERROR`, `error.kind: engine` | Worker failure outside an instruction, or server failure |
 | 500 | `status: ERROR`, `error.kind: response_too_large` | Results exceed the server's response-size limit |
@@ -608,8 +609,9 @@ timings, or captured output.
 }
 ```
 
-Its `kind` is `parse`, `request_too_large`, `busy`, `timeout`, `engine`, or
-`response_too_large` — a separate set from the instruction kinds above.
+Its `kind` is `parse`, `request_too_large`, `busy`, `disk_full`, `timeout`,
+`engine`, or `response_too_large` — a separate set from the instruction kinds
+above.
 
 | Failure | Outcome and recovery |
 | --- | --- |

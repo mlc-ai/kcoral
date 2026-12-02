@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import errno
 import logging
 import re
 import threading
@@ -25,7 +26,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from kcoral import __version__
-from kcoral.config import ServerConfig
+from kcoral.config import ServerConfig, check_kill_lease_seconds
 from kcoral.errors import ValidationError
 from kcoral.protocol import (
     _encode_response,
@@ -74,8 +75,8 @@ def create_app(
         primarily for custom integration and testing. By default the selected
         CPU or GPU mode determines the runtime.
     :returns: An application to run with an HTTP server such as uvicorn.
-    :raises ValueError: If the device mode, disk cache capacity, sandbox or
-        lease policy configuration is invalid.
+    :raises ValueError: If the device mode, disk cache capacity, sandbox,
+        lease policy or worker kill lease configuration is invalid.
 
     Worker processes start during the application's serving lifecycle, not
     when this function is imported. Install the ``server`` extra to use it.
@@ -91,6 +92,9 @@ def create_app(
         raise ValueError("sandbox_readonly_paths requires sandbox='bubblewrap'")
     if config.lease_policy not in LEASE_POLICIES:
         raise ValueError(f"lease_policy must be one of {', '.join(LEASE_POLICIES)}")
+    check_kill_lease_seconds(
+        config.worker_kill_lease_seconds, config.worker_termination_grace_seconds, config.sandbox
+    )
     worker_gpus = config.gpus if config.device == "gpu" else []
     cpu_workers = config.num_workers if config.device == "cpu" else None
     worker_count = (
@@ -149,6 +153,7 @@ def create_app(
                 worker_gpus,
                 runtime_factory,
                 termination_grace_seconds=config.worker_termination_grace_seconds,
+                kill_lease_seconds=config.worker_kill_lease_seconds,
                 workers_per_gpu=config.workers_per_gpu,
                 max_requests_per_worker=config.max_requests_per_worker,
                 cpu_workers=cpu_workers,
@@ -273,16 +278,21 @@ def create_app(
         """Close out a request the endpoint could not, so a front-end bug leaves
         more than a ``request_received`` with no end."""
         request_id = getattr(request.state, "request_id", None)
+        # A full disk is the host's condition, not this request's: answer 503 so
+        # clients retry it like any other temporary unavailability.
+        disk_full = _disk_full_errno(exc)
         request.app.state.events.emit(
             "request_finished",
             level="ERROR",
             request_id=request_id,
-            http_status=500,
+            http_status=503 if disk_full else 500,
             finish_reason="server_error",
-            error_kind="unhandled",
+            error_kind="disk_full" if disk_full else "unhandled",
             error_message=f"{type(exc).__name__}: {exc}"[:_MESSAGE_LIMIT],
             traceback=traceback.format_exc()[-_TRACEBACK_LIMIT:],
         )
+        if disk_full:
+            return _disk_full_response(disk_full, request_id or "")
         return _error_response(500, "engine", "internal server error", request_id or "")
 
     @app.post("/execute")
@@ -438,6 +448,17 @@ def create_app(
             )
             return _error_response(504, "timeout", "execution timed out", request_id)
         except WorkerCrashed as exc:
+            disk_full = _disk_full_errno(exc)
+            if disk_full:  # e.g. preparing a sandbox workspace on a full disk
+                finished(
+                    503,
+                    finish_reason="server_error",
+                    error_kind="disk_full",
+                    error_message=f"{type(exc).__name__}: {exc}"[:_MESSAGE_LIMIT],
+                    worker_id=exc.worker_id,
+                    gpu_id=exc.gpu_id,
+                )
+                return _disk_full_response(disk_full, request_id)
             if exc.instruction_index is None or not 0 <= exc.instruction_index < len(
                 program.instructions
             ):
@@ -622,6 +643,37 @@ def _resolve_output_limit(program: Program, config: ServerConfig) -> int:
         int(program.options.get("output_limit_bytes", config.output_limit_bytes)),
         config.max_output_limit_bytes,
     )
+
+
+# Retry-After for a 503 ``disk_full`` from a full disk (ENOSPC). Space is often freed
+# soon (temporary files, other tenants' jobs); an exceeded quota (EDQUOT) usually
+# needs an operator, so that response carries no Retry-After.
+DISK_FULL_RETRY_AFTER_SECONDS = 30
+
+
+def _disk_full_errno(exc: BaseException) -> int | None:
+    """ENOSPC or EDQUOT if ``exc``, or an exception it was raised from or during, is one."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, OSError) and current.errno in (errno.ENOSPC, errno.EDQUOT):
+            return current.errno
+        current = current.__cause__ or current.__context__
+    return None
+
+
+def _disk_full_response(error_number: int, request_id: str) -> JSONResponse:
+    if error_number == errno.EDQUOT:
+        return _error_response(
+            503,
+            "disk_full",
+            "server disk quota exceeded; this may not clear without an operator",
+            request_id,
+        )
+    response = _error_response(503, "disk_full", "server disk is full; retry later", request_id)
+    response.headers["Retry-After"] = str(DISK_FULL_RETRY_AFTER_SECONDS)
+    return response
 
 
 def _error_response(status: int, kind: str, message: str, request_id: str) -> JSONResponse:

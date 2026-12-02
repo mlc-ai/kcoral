@@ -458,6 +458,81 @@ def test_an_unhandled_front_end_error_still_finishes_the_request(tmp_path, monke
     assert finished["request_id"] == _one(_read_events(tmp_path), "request_received")["request_id"]
 
 
+def _disk_full_client(tmp_path, monkeypatch, exc):
+    import kcoral.server.app as app_module
+
+    def full(payload, parts):
+        raise exc
+
+    monkeypatch.setattr(app_module, "_encode_response", full)
+    config = ServerConfig(
+        sandbox="none",
+        gpus=[0],
+        log_dir=tmp_path / "logs",
+        max_requests_per_worker=0,
+        workers_per_gpu=1,
+    )
+    return TestClient(
+        create_app(config, runtime_factory=fake_runtime_factory), raise_server_exceptions=False
+    )
+
+
+@pytest.mark.parametrize(
+    "error_name, retry_after",
+    # A full disk often clears soon; an exceeded quota may need an operator.
+    [("ENOSPC", True), ("EDQUOT", False)],
+)
+def test_a_full_disk_answers_503_so_clients_retry(tmp_path, monkeypatch, error_name, retry_after):
+    import errno
+    import os
+
+    from kcoral.server.app import DISK_FULL_RETRY_AFTER_SECONDS
+
+    code = getattr(errno, error_name)
+    exc = OSError(code, os.strerror(code), "/tmp/kcoral-program-x")
+    with _disk_full_client(tmp_path, monkeypatch, exc) as client:
+        response = _post(client, STRUCTURAL_PROGRAM)
+    assert response.status_code == 503
+    assert response.json()["error"]["kind"] == "disk_full"
+    if retry_after:
+        assert response.headers["Retry-After"] == str(DISK_FULL_RETRY_AFTER_SECONDS)
+    else:
+        assert "Retry-After" not in response.headers
+        assert "quota" in response.json()["error"]["message"]
+    finished = _finished(tmp_path)
+    assert finished["http_status"] == 503 and finished["error_kind"] == "disk_full"
+    assert os.strerror(code) in finished["error_message"]
+
+
+def test_a_worker_crash_caused_by_a_full_disk_answers_503(tmp_path, monkeypatch):
+    import errno
+
+    from kcoral.runtime.pool import WorkerPool
+    from kcoral.runtime.worker import WorkerCrashed
+
+    def crash(self, *args, **kwargs):
+        try:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        except OSError as exc:
+            # As the bubblewrap worker reports a sandbox workspace it cannot prepare.
+            raise WorkerCrashed(f"cannot prepare sandbox workspace: {exc}") from exc
+
+    monkeypatch.setattr(WorkerPool, "submit", crash)
+    config = ServerConfig(
+        sandbox="none",
+        gpus=[0],
+        log_dir=tmp_path / "logs",
+        max_requests_per_worker=0,
+        workers_per_gpu=1,
+    )
+    with TestClient(create_app(config, runtime_factory=fake_runtime_factory)) as client:
+        response = _post(client, STRUCTURAL_PROGRAM)
+    assert response.status_code == 503
+    assert response.json()["error"]["kind"] == "disk_full"
+    finished = _finished(tmp_path)
+    assert finished["http_status"] == 503 and finished["error_kind"] == "disk_full"
+
+
 # --- the log itself ----------------------------------------------------------
 
 

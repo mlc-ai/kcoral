@@ -246,6 +246,7 @@ worker exclusive access to its GPU while it executes or measures GPU work.
 | `--workers-per-gpu` | `8` | — | Workers per GPU in GPU mode |
 | `--max-requests-per-worker` | `1` | — | Requests before replacement; `0` allows unlimited reuse |
 | `--worker-termination-grace-seconds` | `5` | — | Seconds between SIGTERM and SIGKILL when stopping a failed worker |
+| `--worker-kill-lease-seconds` | `0` (disabled) | — | Opt-in, `--sandbox none` only: seconds a worker kill may hold its GPU before releasing it; see below |
 | `--sandbox` | `bubblewrap` | — | Filesystem isolation; `none` disables it |
 | `--sandbox-readonly-path` | No additional paths | — | Additional read-only dependency path; repeatable |
 | `--lease-policy` | `fifo` | — | Lease grant order: `fifo` by arrival, `fair` takes turns between clients |
@@ -258,6 +259,20 @@ target architecture. CPU mode ignores `--gpus` and uses `--num-workers` instead.
 The default replaces a worker after each request, giving the next request a
 fresh process and GPU context. Reusing workers can reduce replacement overhead,
 but reset and poison detection cannot contain every effect of invalid GPU code.
+
+Killing a worker holds its GPU until the worker's whole process tree has exited,
+so a kernel it left running cannot overlap another request. A process stuck in
+uninterruptible sleep, for example on a stalled disk, cannot exit, and that
+stalls every request waiting for the GPU. `--worker-kill-lease-seconds` bounds
+this: once a kill has run that long, the server releases the GPU only when
+every process still left in the tree has SIGKILL pending, so none can run user
+code again even if it is stuck in uninterruptible sleep, and NVML has reported
+no kernel running for three one-second polls in a row. Until then it keeps the
+GPU, as without the option. The worker's position stays out of service until
+its processes exit. A GPU released this way may still hold the stuck
+processes' device memory, so the next request on it can run out of memory. The
+value must exceed twice `--worker-termination-grace-seconds`, the longest a kill
+can take to send SIGKILL, and the option requires `--sandbox none`.
 
 ### Time and size limits
 
