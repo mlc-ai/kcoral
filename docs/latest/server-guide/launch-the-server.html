@@ -582,17 +582,22 @@ worker exclusive access to its GPU while it executes or measures GPU work.</p>
 <td><p>—</p></td>
 <td><p>Seconds between SIGTERM and SIGKILL when stopping a failed worker</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--sandbox</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--worker-kill-lease-seconds</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code> (disabled)</p></td>
+<td><p>—</p></td>
+<td><p>Opt-in, <code class="docutils literal notranslate"><span class="pre">--sandbox</span> <span class="pre">none</span></code> only: seconds a worker kill may hold its GPU before releasing it; see below</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--sandbox</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bubblewrap</span></code></p></td>
 <td><p>—</p></td>
 <td><p>Filesystem isolation; <code class="docutils literal notranslate"><span class="pre">none</span></code> disables it</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--sandbox-readonly-path</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--sandbox-readonly-path</span></code></p></td>
 <td><p>No additional paths</p></td>
 <td><p>—</p></td>
 <td><p>Additional read-only dependency path; repeatable</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--lease-policy</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--lease-policy</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">fifo</span></code></p></td>
 <td><p>—</p></td>
 <td><p>Lease grant order: <code class="docutils literal notranslate"><span class="pre">fifo</span></code> by arrival, <code class="docutils literal notranslate"><span class="pre">fair</span></code> takes turns between clients</p></td>
@@ -607,6 +612,19 @@ target architecture. CPU mode ignores <code class="docutils literal notranslate"
 <p>The default replaces a worker after each request, giving the next request a
 fresh process and GPU context. Reusing workers can reduce replacement overhead,
 but reset and poison detection cannot contain every effect of invalid GPU code.</p>
+<p>Killing a worker holds its GPU until the worker’s whole process tree has exited,
+so a kernel it left running cannot overlap another request. A process stuck in
+uninterruptible sleep, for example on a stalled disk, cannot exit, and that
+stalls every request waiting for the GPU. <code class="docutils literal notranslate"><span class="pre">--worker-kill-lease-seconds</span></code> bounds
+this: once a kill has run that long, the server releases the GPU only when
+every process still left in the tree has SIGKILL pending, so none can run user
+code again even if it is stuck in uninterruptible sleep, and NVML has reported
+no kernel running for three one-second polls in a row. Until then it keeps the
+GPU, as without the option. The worker’s position stays out of service until
+its processes exit. A GPU released this way may still hold the stuck
+processes’ device memory, so the next request on it can run out of memory. The
+value must exceed twice <code class="docutils literal notranslate"><span class="pre">--worker-termination-grace-seconds</span></code>, the longest a kill
+can take to send SIGKILL, and the option requires <code class="docutils literal notranslate"><span class="pre">--sandbox</span> <span class="pre">none</span></code>.</p>
 </section>
 <section id="time-and-size-limits">
 <h3>Time and size limits<a class="headerlink" href="#time-and-size-limits" title="Link to this heading">¶</a></h3>
@@ -829,7 +847,7 @@ See <a class="reference internal" href="logging.html"><span class="std std-doc">
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=eb506a5c"></script>
+</div><script src="../_static/documentation_options.js?v=6d09ca56"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>

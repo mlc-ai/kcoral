@@ -240,7 +240,12 @@ by `benchmark` or your own measurement code.
 - `CACHE_MISS` — blobs missing; the Python client retries with the missing
   blobs, then with all local blobs if that retry misses again.
 - Exceptions: `KCoralError` (carries `status_code` and `kind`; 503
-  means no worker free, 504 means `timeout_seconds` hit), `TransportError`
+  means the server cannot take the request now: `kind` `busy` when no worker
+  is free, `disk_full` when its disk is full; both are retryable, after
+  `Retry-After` when present. A `disk_full` without `Retry-After` means a
+  disk quota was exceeded, which may not clear without an operator. 504 means `timeout_seconds` hit; the worker is
+  then replaced in the background, so an immediate retry may queue or get a
+  503), `TransportError`
   (no HTTP response could be obtained; execution may have occurred),
   `ProtocolError` (malformed response or failed cache recovery).
 
