@@ -328,6 +328,7 @@ earlier instructions.
 | `id` | string | yes | Unique handle for the result |
 | `fn` | reference | yes | An earlier callable handle, `{"$ref": id}` |
 | `args` | array | no | Positional arguments, default `[]` |
+| `timeout_seconds` | number or null | no | Finite, strictly positive deadline for this instruction alone; omitted or `null` means none |
 
 | Value in `args` | Passed to the callable |
 | --- | --- |
@@ -338,6 +339,17 @@ earlier instructions.
 Selecting an object with `get_function` does not prove it is callable; using a
 non-callable object here fails at execution. `run` binds the computed value but
 does not include it in the response; add a `return` to expose it.
+
+A `run` with `timeout_seconds` is timed from its start until the next
+instruction starts, excluding GPU lease waits. Earlier GPU work is drained
+before its clock starts, and the GPU is drained again before it ends, so the
+deadline covers exactly the kernels it launched. Past the deadline, its worker
+is killed and replaced, and the program fails at this instruction with error
+kind `instruction_timeout`. Earlier returns are lost with the worker; the
+captured `stdout` and `stderr` are kept, except Python output the instruction
+had not yet flushed. The request's `timeout_seconds` still bounds the whole
+program; when it runs out no later than the instruction's deadline, the request
+times out instead.
 
 Uploaded Python can perform tasks such as allocation, compilation, correctness
 checks and measurement. A callable returned by a `run` can be used by a later
@@ -587,8 +599,9 @@ encoding adds neither a `results` entry nor binary parts.
 | `instruction_id` | string \| null | The instruction's `id`; `null` only for `return` |
 | `traceback` | string | Server-side traceback, retaining at most the final 8192 characters; can be empty for native crashes or cleanup errors |
 
-Instruction error kinds are `parse`, `compile`, `runtime`, `gpu_access`,
-`correctness`, `serialization`, `unavailable`, and `engine`. An unhandled Python
+Instruction error kinds are `parse`, `compile`, `runtime`, `instruction_timeout`,
+`gpu_access`, `correctness`, `serialization`, `unavailable`, and `engine`.
+`instruction_timeout` means a `run` exceeded its own `timeout_seconds`. An unhandled Python
 exception from a `run`, including `AssertionError`, is reported as `engine`;
 `correctness` is used when the harness explicitly raises that execution error.
 A `gpu_access` error means a `cpu_only` function entered the CUDA API; it adds
@@ -616,6 +629,7 @@ above.
 | Failure | Outcome and recovery |
 | --- | --- |
 | Native uploaded code terminates its worker | `FAILED` with `runtime` for the active instruction |
+| A `run` exceeds its own `timeout_seconds` | `FAILED` with `instruction_timeout` for that instruction; its worker is replaced |
 | CUDA error poisons the worker's context | `FAILED` for the active instruction; only that worker process is replaced before it accepts another program |
 | Non-sticky CUDA launch error found while draining the request | `FAILED`; the error is cleared, and a healthy worker can be reused if its configured request limit permits |
 | Timeout, worker failure outside an instruction, or server failure | `ERROR` |
