@@ -216,21 +216,24 @@ def _parse_options(value: Any) -> dict[str, Any]:
             raise ValidationError("'gpu_count' must be an integer between 1 and 8")
         options["gpu_count"] = count
     if "timeout_seconds" in value:
-        timeout = value["timeout_seconds"]
-        if (
-            isinstance(timeout, bool)
-            or not isinstance(timeout, (int, float))
-            or not math.isfinite(timeout)
-            or timeout <= 0
-        ):
-            raise ValidationError("'timeout_seconds' must be a finite positive number")
-        options["timeout_seconds"] = float(timeout)
+        options["timeout_seconds"] = _parse_timeout(value["timeout_seconds"], "'timeout_seconds'")
     if "output_limit_bytes" in value:
         output_limit = value["output_limit_bytes"]
         if isinstance(output_limit, bool) or not isinstance(output_limit, int) or output_limit < 0:
             raise ValidationError("'output_limit_bytes' must be a non-negative integer")
         options["output_limit_bytes"] = output_limit
     return options
+
+
+def _parse_timeout(timeout: Any, label: str) -> float:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise ValidationError(f"{label} must be a finite positive number")
+    return float(timeout)
 
 
 def _parse_upload(item: dict[str, Any], index: int) -> Upload | FileUpload:
@@ -339,7 +342,12 @@ def _parse_get_function(item: dict[str, Any], index: int, handles: set[str]) -> 
 
 
 def _parse_run(item: dict[str, Any], index: int, handles: set[str]) -> Run:
-    _check_fields(item, {"op", "id", "fn", "args"}, {"op", "id", "fn"}, f"instruction {index}")
+    _check_fields(
+        item,
+        {"op", "id", "fn", "args", "timeout_seconds"},
+        {"op", "id", "fn"},
+        f"instruction {index}",
+    )
     raw_fn = item["fn"]
     if not is_ref(raw_fn):
         raise ValidationError(f"run {item['id']!r}: 'fn' must be {{'$ref': id}}")
@@ -357,7 +365,10 @@ def _parse_run(item: dict[str, Any], index: int, handles: set[str]) -> Run:
         else:
             _validate_json_value(argument, f"run {item['id']!r} argument")
             args.append(argument)
-    return Run(id=item["id"], fn=fn, args=args)
+    timeout = item.get("timeout_seconds")
+    if timeout is not None:
+        timeout = _parse_timeout(timeout, f"run {item['id']!r}: 'timeout_seconds'")
+    return Run(id=item["id"], fn=fn, args=args, timeout_seconds=timeout)
 
 
 def _parse_return(

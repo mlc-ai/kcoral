@@ -1106,3 +1106,25 @@ def _capture(fn, *args):
         return fn(*args)
     except Exception as exc:
         return exc
+
+
+def test_run_timeout_excludes_waiting_for_the_gpu_lease(shared_gpu_pool):
+    """A deadline-bound run that waits out another worker's lease still completes."""
+    results: dict[str, object] = {}
+    compile_ = harness_call("c", "cpu_sleep", [0.6])
+    timed = harness_call("t", "structural", [])
+    timed[2] = Run("t", timed[2].fn, [], timeout_seconds=0.5)
+    # Loaded up front, so the timed run is the instruction that waits for the GPU.
+    waiter_program = prog(compile_[0], compile_[1], timed[0], timed[1], compile_[2], timed[2])
+    waiter = _submit_into(results, "waiter", shared_gpu_pool, waiter_program)
+    waiter.start()
+    time.sleep(0.2)  # into the cpu_sleep, where the lease is dropped
+    holder = _submit_into(
+        results, "holder", shared_gpu_pool, prog(*harness_call("s", "sleep", [1.5]))
+    )
+    holder.start()
+    waiter.join(), holder.join()
+
+    assert results["holder"].execution.status == "COMPLETED"
+    assert results["waiter"].execution.status == "COMPLETED", results["waiter"].execution.error
+    assert results["waiter"].lease_wait_ms > 500

@@ -266,6 +266,7 @@ def _parse_error(error: Any) -> dict[str, Any]:
         "parse",
         "compile",
         "runtime",
+        "instruction_timeout",
         "gpu_access",
         "correctness",
         "serialization",

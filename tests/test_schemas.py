@@ -472,3 +472,23 @@ def test_strict_json_rejects_duplicate_keys_and_non_finite_numbers():
         strict_json_loads('{"instructions": [], "instructions": []}')
     with pytest.raises(ValidationError, match="non-finite"):
         strict_json_loads('{"value": NaN}')
+
+
+def test_run_timeout_seconds_is_optional_and_validated():
+    def run(**fields):
+        return {"op": "run", "id": "r", "fn": {"$ref": "f"}, **fields}
+
+    head = [
+        {"op": "upload", "id": "m", "kind": "module", "source": ""},
+        {"op": "get_function", "id": "f", "module": {"$ref": "m"}, "name": "main"},
+    ]
+    for fields, expected in [
+        ({}, None),
+        ({"timeout_seconds": None}, None),
+        ({"timeout_seconds": 2}, 2.0),
+    ]:
+        program = parse_program({"instructions": [*head, run(**fields)]})
+        assert program.instructions[-1].timeout_seconds == expected
+    for bad in [0, -1, True, "1", float("inf")]:
+        with pytest.raises(ValidationError, match="timeout_seconds"):
+            parse_program({"instructions": [*head, run(timeout_seconds=bad)]})

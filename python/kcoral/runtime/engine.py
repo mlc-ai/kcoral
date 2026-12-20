@@ -54,7 +54,7 @@ def execute(
     lease: Lease,
     *,
     workspace_dir: str,
-    progress: Callable[[int], None] | None = None,
+    progress: Callable[[int | None], None] | None = None,
     cleanup_failed: Callable[[BaseException], None] | None = None,
     capture_dir: str | None = None,
 ) -> ProgramOutcome:
@@ -62,7 +62,8 @@ def execute(
 
     The GPU is claimed on the first instruction that needs it and given up around
     each function declared ``cpu_only`` at ``get_function``. Those calls are
-    watched for CUDA access.
+    watched for CUDA access. ``progress`` receives each instruction's index as it
+    starts, then ``None`` once they are done, before cleanup.
 
     The caller owns creation and cleanup of ``workspace_dir``. Production
     workers use a parent-owned directory so it can be removed if the child dies.
@@ -87,7 +88,7 @@ def _execute_in_workspace(
     runtime: Runtime,
     lease: Lease,
     *,
-    progress: Callable[[int], None] | None,
+    progress: Callable[[int | None], None] | None,
     cleanup_failed: Callable[[BaseException], None] | None,
     capture_dir: str | None,
     workspace_dir: str,
@@ -105,11 +106,18 @@ def _execute_in_workspace(
     current: Instruction | None = None
     captured = CapturedOutput()
     try:
-        with _capture_output(_output_limit(program), capture_dir) as captured:
+        with _capture_output(output_limit(program), capture_dir) as captured:
             try:
-                for current_index, instruction in enumerate(program.instructions):
-                    current = instruction
+                for index, instruction in enumerate(program.instructions):
+                    if isinstance(instruction, Run) and instruction.timeout_seconds is not None:
+                        # Drain earlier GPU work before this instruction's clock starts.
+                        # A failure or hang here belongs to the instruction before it.
+                        _synchronize(runtime, lease)
+                    current_index, current = index, instruction
                     if progress is not None:
+                        # What earlier instructions printed reaches the capture files,
+                        # so a worker killed during this one still has it to report.
+                        _flush_output()
                         progress(current_index)
                     _place(instruction, off_gpu, runtime, lease)
                     if isinstance(instruction, FileUpload):
@@ -193,6 +201,8 @@ def _execute_in_workspace(
                     "engine", f"{type(exc).__name__}: {exc}", current_index, current
                 )
     finally:
+        if progress is not None:
+            progress(None)  # instructions done; cleanup is no instruction's time
         # Handle destruction and reset can touch CUDA, even after a CPU-only tail.
         lease.acquire()
         try:
@@ -275,7 +285,30 @@ def _invoke(
     args = [env[arg.id] if isinstance(arg, Ref) else arg for arg in instruction.args]
     watched = instruction.fn in off_gpu
     with runtime.forbid_gpu() if watched else nullcontext():
-        return fn(*args)
+        result = fn(*args)
+    if instruction.timeout_seconds is not None and not watched:
+        # Kernels launch asynchronously. Drain them inside this instruction's
+        # deadline, or a hung one would stall a later instruction instead.
+        _synchronize(runtime)
+    return result
+
+
+def _synchronize(runtime: Runtime, lease: Lease | None = None) -> None:
+    """Drain the GPU, unless ``lease`` is given and not held: then nothing runs there."""
+    if lease is not None and not lease.held:
+        return
+    try:
+        runtime.synchronize()
+    except Exception as exc:
+        raise ExecutionError("runtime", f"{type(exc).__name__}: {exc}") from exc
+
+
+def _flush_output() -> None:
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:  # uploaded code may have closed or replaced them
+        pass
 
 
 @contextmanager
@@ -451,7 +484,7 @@ class _ValueEncoder:
         }
 
 
-def _output_limit(program: Program) -> int:
+def output_limit(program: Program) -> int:
     return int(program.options.get("output_limit_bytes", DEFAULT_OUTPUT_LIMIT_BYTES))
 
 
@@ -517,6 +550,27 @@ def _capture_files(capture_dir: str | None) -> Iterator[tuple[IO[bytes], IO[byte
                 os.unlink(path)  # so the next request cannot inherit this one's output
             except OSError:
                 pass
+
+
+def read_captured_streams(
+    capture_dir: str | None, pid: int | None, limit_bytes: int
+) -> CapturedOutput:
+    """What a worker still running had captured, as its outcome would carry it.
+
+    Leaves the files in place for :func:`read_captured_output`, which removes them.
+    """
+    captured = CapturedOutput()
+    if capture_dir is None or pid is None or limit_bytes <= 0:
+        return captured
+    for suffix, stream in (("out", "stdout"), ("err", "stderr")):
+        try:
+            with open(os.path.join(capture_dir, f"{pid}.{suffix}"), "rb") as file:
+                text, truncated = _read_captured(file, limit_bytes)
+        except OSError:
+            continue
+        setattr(captured, stream, text)
+        setattr(captured, f"{stream}_truncated", truncated)
+    return captured
 
 
 def read_captured_output(capture_dir: str | None, pid: int | None, limit_bytes: int) -> str:
