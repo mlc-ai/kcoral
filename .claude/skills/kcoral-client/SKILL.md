@@ -77,7 +77,7 @@ Program.upload(kind="library", value=...) -> Register
 Program.upload_file(blob=..., path=...) -> Register
 Program.upload_folder(folder, *, path=...) -> None
 Program.get_function(module=..., name=..., cpu_only=False) -> Register
-Program.run(fn=..., args=[]) -> Register
+Program.run(fn=..., args=[], timeout_seconds=None) -> Register  # per-call deadline; past it: FAILED, kind instruction_timeout
 Program.return_(key=..., value=...) -> None
 Program.return_file(key=..., path=...) -> None    # str or Register resolving to str
 Program.return_folder(key=..., path=...) -> None  # str or Register resolving to str

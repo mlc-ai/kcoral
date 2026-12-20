@@ -1103,3 +1103,32 @@ def test_parallel_hashes_use_snapshots_and_resolve_before_serialization(monkeypa
     assert program.instructions == instructions
     assert not program._pending_blobs
     assert not [thread for thread in threading.enumerate() if thread.name.startswith("kcoral-hash")]
+
+
+def test_run_timeout_fails_that_instruction(server_url):
+    def program_with(fast_timeout, slow_timeout):
+        program = Program()
+        sleep = harness_function(program, "sleep", "sleep")
+        program.run(id="fast", fn=sleep, args=[0], timeout_seconds=fast_timeout)
+        printer = program.upload(id="p", kind="module", source="def main():\n    print('ran')\n")
+        program.run(id="print", fn=program.get_function(id="say", module=printer, name="main"))
+        program.run(id="hang", fn=sleep, args=[30], timeout_seconds=slow_timeout)
+        return program
+
+    with Client(server_url) as client:
+        started = time.monotonic()
+        outcome = client.execute(program_with(5, 0.5))
+        assert time.monotonic() - started < 10
+        assert outcome.status == "FAILED"
+        assert outcome.error["kind"] == "instruction_timeout"
+        assert outcome.error["instruction_id"] == "hang"
+        assert outcome.error["instruction_index"] == 6
+        assert outcome.stdout == "ran\n"  # printed before the hang, kept past the kill
+        # The request's own deadline, reached first, is still a 504.
+        with pytest.raises(KCoralError) as exc_info:
+            client.execute(program_with(None, 5), timeout_seconds=0.5)
+        assert exc_info.value.status_code == 504
+        # The timed-out worker was replaced.
+        program = Program()
+        program.run(id="ok", fn=harness_function(program, "sleep", "ok"), args=[0])
+        assert client.execute(program).status == "COMPLETED"

@@ -32,6 +32,7 @@ from kcoral.protocol import (
     _encode_response,
     parse_request,
 )
+from kcoral.runtime.engine import CapturedOutput
 from kcoral.runtime.lease import LEASE_POLICIES
 from kcoral.runtime.pool import PoolBusy, SubmitOutcome, WorkerPool
 from kcoral.runtime.worker import (
@@ -54,6 +55,7 @@ _FINISH_REASON_LEVEL = {
     "completed": "INFO",
     "program_failed": "INFO",
     "timeout": "WARNING",
+    "instruction_timeout": "INFO",
     "cancelled": "INFO",
     "crashed": "ERROR",
     "no_worker": "WARNING",
@@ -436,17 +438,24 @@ def create_app(
                 request_id,
             )
         except WorkerTimeout as exc:
-            finished(
-                504,
-                finish_reason="timeout",
-                worker_id=exc.worker_id,
-                gpu_id=exc.gpu_id,
-                queue_ms=exc.queue_ms,
-                elapsed_ms=exc.elapsed_ms,
-                timeout_seconds=timeout,
-                output_tail=exc.output_tail or None,
-            )
-            return _error_response(504, "timeout", "execution timed out", request_id)
+            if exc.instruction_index is not None:
+                # A run instruction's own deadline: the program failed there.
+                outcome = _attributed_failure(
+                    program, exc, "instruction_timeout", str(exc), "instruction_timeout"
+                )
+                crash_tail = exc.output_tail
+            else:
+                finished(
+                    504,
+                    finish_reason="timeout",
+                    worker_id=exc.worker_id,
+                    gpu_id=exc.gpu_id,
+                    queue_ms=exc.queue_ms,
+                    elapsed_ms=exc.elapsed_ms,
+                    timeout_seconds=timeout,
+                    output_tail=exc.output_tail or None,
+                )
+                return _error_response(504, "timeout", "execution timed out", request_id)
         except WorkerCrashed as exc:
             disk_full = _disk_full_errno(exc)
             if disk_full:  # e.g. preparing a sandbox workspace on a full disk
@@ -473,28 +482,8 @@ def create_app(
                     output_tail=exc.output_tail or None,
                 )
                 return _error_response(500, "engine", "worker crashed", request_id)
-            instruction = program.instructions[exc.instruction_index]
-            execution = ProgramOutcome(
-                status="FAILED",
-                error={
-                    "kind": "runtime",
-                    "message": "worker exited while executing the instruction",
-                    "instruction_index": exc.instruction_index,
-                    "instruction_op": instruction.op,
-                    "instruction_id": getattr(instruction, "id", None),
-                    "traceback": "",
-                },
-            )
-            outcome = SubmitOutcome(
-                execution=execution,
-                gpu_id=exc.gpu_id,
-                queue_ms=exc.queue_ms or 0.0,
-                elapsed_ms=exc.elapsed_ms or 0.0,
-                lease_wait_ms=exc.lease_wait_ms,
-                lease_held_ms=exc.lease_held_ms,
-                worker_id=exc.worker_id or "",
-                finish_reason="crashed",
-                gpu_ids=getattr(exc, "gpu_ids", ()),
+            outcome = _attributed_failure(
+                program, exc, "runtime", "worker exited while executing the instruction", "crashed"
             )
             crash_exitcode, crash_tail = exc.exitcode, exc.output_tail
         finally:
@@ -629,6 +618,44 @@ def _describe(config: ServerConfig) -> dict[str, object]:
         )
         for key, value in asdict(config).items()
     }
+
+
+def _attributed_failure(
+    program: Program,
+    exc: WorkerCrashed | WorkerTimeout,
+    kind: str,
+    message: str,
+    finish_reason: str,
+) -> SubmitOutcome:
+    """A FAILED program for a worker lost during the instruction ``exc`` names."""
+    instruction = program.instructions[exc.instruction_index]
+    captured = getattr(exc, "captured", None) or CapturedOutput()
+    execution = ProgramOutcome(
+        status="FAILED",
+        error={
+            "kind": kind,
+            "message": message,
+            "instruction_index": exc.instruction_index,
+            "instruction_op": instruction.op,
+            "instruction_id": getattr(instruction, "id", None),
+            "traceback": "",
+        },
+        stdout=captured.stdout,
+        stderr=captured.stderr,
+        stdout_truncated=captured.stdout_truncated,
+        stderr_truncated=captured.stderr_truncated,
+    )
+    return SubmitOutcome(
+        execution=execution,
+        gpu_id=exc.gpu_id,
+        queue_ms=exc.queue_ms or 0.0,
+        elapsed_ms=exc.elapsed_ms or 0.0,
+        lease_wait_ms=exc.lease_wait_ms,
+        lease_held_ms=exc.lease_held_ms,
+        worker_id=exc.worker_id or "",
+        finish_reason=finish_reason,
+        gpu_ids=getattr(exc, "gpu_ids", ()),
+    )
 
 
 def _resolve_timeout(program: Program, config: ServerConfig) -> float:

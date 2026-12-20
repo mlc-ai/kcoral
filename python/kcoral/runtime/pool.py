@@ -18,6 +18,7 @@ run on one GPU at once - see :mod:`kcoral.runtime.lease`.
 from __future__ import annotations
 
 import asyncio
+import tempfile
 import threading
 import time
 from collections import deque
@@ -192,6 +193,14 @@ class WorkerPool:
         self._kill_lease_seconds = kill_lease_seconds
         self._events = events or EventLogger(None)
         capture_dir = self._events.subdir("output")
+        self._own_capture_dir: tempfile.TemporaryDirectory | None = None
+        if capture_dir is None:
+            # Named capture files, so the parent can read what a worker it is
+            # killing had printed: a run past its own deadline reports it.
+            self._own_capture_dir = tempfile.TemporaryDirectory(
+                prefix="kcoral-output-", ignore_cleanup_errors=True
+            )
+            capture_dir = Path(self._own_capture_dir.name)
         # (device, index) pairs: the index names a worker within its device, so a
         # CPU pool's workers stay distinguishable in the log without a GPU id.
         devices: list[tuple[int | None, int]]
@@ -581,5 +590,7 @@ class WorkerPool:
             for worker in list(self._transient_workers):
                 worker.close()
                 self._transient_workers.remove(worker)
+            if self._own_capture_dir is not None and not abandoned:
+                self._own_capture_dir.cleanup()
             self._shutdown_done = True
             self._events.emit("shutdown_complete")

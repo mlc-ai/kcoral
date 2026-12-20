@@ -29,7 +29,13 @@ from multiprocessing.connection import wait
 from pathlib import Path
 
 from kcoral.config import check_kill_lease_seconds
-from kcoral.runtime.engine import execute, read_captured_output
+from kcoral.runtime.engine import (
+    CapturedOutput,
+    execute,
+    output_limit,
+    read_captured_output,
+    read_captured_streams,
+)
 from kcoral.runtime.gpu import GPURuntime
 from kcoral.runtime.lease import GPULeases, GPUUnavailable, LeaseClient, NoopLease, NoopLeases
 from kcoral.schemas import BlobHandle
@@ -364,6 +370,12 @@ class WorkerTimeout(Exception):
     queue_ms: float | None = None
     elapsed_ms: float | None = None
     output_tail: str = ""
+    # Set when a run instruction's own ``timeout_seconds`` ran out, rather than
+    # the program's; the front-end then answers a FAILED program, not a 504.
+    instruction_index: int | None = None
+    captured: CapturedOutput | None = None
+    lease_wait_ms: float = 0.0
+    lease_held_ms: float = 0.0
 
 
 class Worker:
@@ -704,9 +716,12 @@ class Worker:
 
         The deadline covers only the worker's own work - time blocked on a lease
         another worker holds is not counted, or ``timeout_seconds`` would mean
-        different things at different loads.
+        different things at different loads. A run instruction's own
+        ``timeout_seconds`` is kept the same way, from the worker's report that
+        it started the instruction until its next report.
         """
         remaining = timeout
+        instruction_remaining: float | None = None
         lease_wait_ms = 0.0
         lease_held_ms = 0.0
         held_since: float | None = None
@@ -719,23 +734,53 @@ class Worker:
                     _send_handle(self._conn, fd)
             while True:
                 waited_from = time.monotonic()
-                answered = self._await_response(remaining, cancelled)
+                answered = self._await_response(
+                    remaining
+                    if instruction_remaining is None
+                    else min(remaining, instruction_remaining),
+                    cancelled,
+                )
                 if not answered and cancelled is not None and cancelled.is_set():
                     # A message that beat the cancel is read first; if it is the
                     # outcome, the worker finished and need not be replaced.
                     raise self._cancel(leases)
                 if not answered:  # no answer by the deadline -> hung
-                    timed_out = WorkerTimeout(
-                        f"program exceeded {timeout}s in {self._description()}"
-                    )
+                    if instruction_remaining is not None and instruction_remaining < remaining:
+                        assert instruction_index is not None
+                        limit = program.instructions[instruction_index].timeout_seconds
+                        timed_out = WorkerTimeout(f"instruction exceeded {limit}s")
+                        timed_out.instruction_index = instruction_index
+                        # Answered as a FAILED program, which reports these.
+                        timed_out.captured = read_captured_streams(
+                            *self._capture_location(), output_limit(program)
+                        )
+                        timed_out.lease_wait_ms = lease_wait_ms
+                        timed_out.lease_held_ms = lease_held_ms + (
+                            0.0 if held_since is None else (time.monotonic() - held_since) * 1000
+                        )
+                    else:
+                        timed_out = WorkerTimeout(
+                            f"program exceeded {timeout}s in {self._description()}"
+                        )
                     timed_out.worker_id = self.worker_id
                     timed_out.output_tail = self._output_tail()  # before the kill removes it
                     self._time_out(timed_out, leases, defer_timeout_replacement)
                     raise timed_out
-                remaining -= time.monotonic() - waited_from
+                waited = time.monotonic() - waited_from
+                remaining -= waited
+                if instruction_remaining is not None:
+                    instruction_remaining -= waited
                 message = self._conn.recv()
                 if isinstance(message, dict) and "__instruction__" in message:
+                    # ``None`` marks the end of the instructions: cleanup follows,
+                    # still attributed to the last one but not on its deadline.
+                    if message["__instruction__"] is None:
+                        instruction_remaining = None
+                        continue
                     instruction_index = message["__instruction__"]
+                    instruction_remaining = getattr(
+                        program.instructions[instruction_index], "timeout_seconds", None
+                    )
                     continue
                 if isinstance(message, dict) and "__outcome__" in message:
                     if cleanup_error := message.get("__sandbox_cleanup_error__"):
@@ -872,16 +917,16 @@ class Worker:
         self._abandon_and_respawn(leases, "cancelled")
         return RequestCancelled(f"request cancelled in {self._description()}")
 
+    def _capture_location(self) -> tuple[str | None, int | None]:
+        """Where this worker's captured output files are, and the pid naming them."""
+        if self._sandbox is not None:
+            return str(self._sandbox.workspace / sandboxing.PRIVATE / "output"), self._capture_pid
+        return self._capture_dir, self.pid
+
     def _output_tail(self) -> str:
         """What the worker had printed when it stopped answering. Its own copy
         travels back in the outcome, but a worker that never answers has none."""
-        if self._sandbox is not None:
-            return read_captured_output(
-                str(self._sandbox.workspace / sandboxing.PRIVATE / "output"),
-                self._capture_pid,
-                _OUTPUT_TAIL_BYTES,
-            )
-        return read_captured_output(self._capture_dir, self.pid, _OUTPUT_TAIL_BYTES)
+        return read_captured_output(*self._capture_location(), _OUTPUT_TAIL_BYTES)
 
     def replace(self, leases: GPULeases | NoopLeases, reason: str) -> None:
         """Swap in a fresh process, normally on the pool's replacement thread."""

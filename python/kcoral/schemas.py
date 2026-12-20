@@ -55,6 +55,7 @@ class Run:
     id: str
     fn: Ref
     args: list[Any] = field(default_factory=list)  # ``Ref`` or a JSON literal
+    timeout_seconds: float | None = None  # this instruction's own execution budget
     op: Literal["run"] = "run"
 
 

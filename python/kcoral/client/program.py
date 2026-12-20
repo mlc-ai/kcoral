@@ -297,7 +297,12 @@ class Program:
         return Register(id)
 
     def run(
-        self, *, id: str | None = None, fn: Register, args: list[Any] | None = None
+        self,
+        *,
+        id: str | None = None,
+        fn: Register,
+        args: list[Any] | None = None,
+        timeout_seconds: float | None = None,
     ) -> Register:
         """Append a function call and return a register for its result.
 
@@ -307,6 +312,9 @@ class Program:
             Top-level registers are encoded automatically. Nested lists and
             dictionaries remain JSON literals, including reference-shaped objects.
         :param id: Optional custom instruction identifier. Must be nonempty and unique.
+        :param timeout_seconds: Optional deadline for this call alone, excluding
+            GPU lease waits. Past it the worker is killed and the program fails
+            here with error kind ``instruction_timeout``; ``None`` means no deadline.
         :returns: A register, without automatically returning the value to the client.
         :raises TypeError: If ``fn`` is not a :class:`Register`.
         :raises ValueError: If an identifier is invalid or a reference is unknown.
@@ -321,7 +329,10 @@ class Program:
             for argument in (args or [])
         ]
         id = self._add_id(id, op="run")
-        self._instructions.append({"op": "run", "id": id, "fn": wire_fn, "args": wire_args})
+        instruction = {"op": "run", "id": id, "fn": wire_fn, "args": wire_args}
+        if timeout_seconds is not None:
+            instruction["timeout_seconds"] = timeout_seconds
+        self._instructions.append(instruction)
         return Register(id)
 
     def return_file(self, *, key: str, path: str | Register) -> None:

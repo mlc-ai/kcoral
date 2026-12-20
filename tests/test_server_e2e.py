@@ -1398,3 +1398,37 @@ def test_file_return_still_obeys_final_serialized_response_cap():
         response = post_program(client, program)
     assert response.status_code == 500
     assert response.json()["error"]["kind"] == "response_too_large"
+
+
+@pytest.mark.skipif(
+    os.environ.get("KCORAL_GPU_TEST") != "1",
+    reason="real-kernel end-to-end test requires KCORAL_GPU_TEST=1",
+)
+def test_run_timeout_stops_a_kernel_that_never_finishes():
+    spin = python_instructions("spin", "import torch\ndef main():\n    torch.cuda._sleep(10**13)\n")
+    spin[-1]["timeout_seconds"] = 2  # the launch returns at once; the drain hangs
+    check = python_instructions(
+        "check",
+        "import torch\ndef main():\n    return torch.ones(4, device='cuda').sum().item()\n",
+    )
+    with TestClient(gpu_app()) as client:
+        started = time.monotonic()
+        hung = post_program(client, {"instructions": spin})
+        assert time.monotonic() - started < 30
+        result = hung.json()
+        assert result["status"] == "FAILED"
+        assert result["error"]["kind"] == "instruction_timeout"
+        assert result["error"]["instruction_id"] == "spin"
+        # The same GPU runs the next request on the killed worker's replacement.
+        follow_up = post_program(
+            client,
+            {"instructions": [*check, {"op": "return", "key": "v", "value": {"$ref": "check"}}]},
+        )
+        assert follow_up.json()["status"] == "COMPLETED", follow_up.json().get("error")
+        # An untimed kernel that hangs is no fault of the timed run after it.
+        spin[-1].pop("timeout_seconds")
+        check[-1]["timeout_seconds"] = 1
+        blamed = post_program(
+            client, {"instructions": [*spin, *check], "options": {"timeout_seconds": 5}}
+        )
+        assert blamed.status_code == 504
