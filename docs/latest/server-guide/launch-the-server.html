@@ -504,8 +504,8 @@ client’s long holds can queue another client’s short requests behind all of
 them. With <code class="docutils literal notranslate"><span class="pre">--lease-policy</span> <span class="pre">fair</span></code>, clients take turns: the lease goes to the
 client served least recently, and each client’s own requests stay in arrival
 order. A holder is never interrupted, so a waiting client waits for about
-one hold by each other client, and a worker replacement waits for at most the
-current holder.</p>
+one hold by each other client. Worker replacements and the final cleanup of a
+program that already held the GPU go ahead of every client and take no turn.</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>kcoral<span class="w"> </span>server<span class="w"> </span>--lease-policy<span class="w"> </span>fair
 </pre></div>
 </div>
@@ -520,7 +520,7 @@ so use <code class="docutils literal notranslate"><span class="pre">fair</span><
 <p>Fairness applies only to GPU leases; waiting for a free worker stays
 first-come. Turns are counted per lease, not per request or GPU time: a request
 that gives up the GPU partway through, such as for a CPU-only phase, waits for
-another turn each time it needs the GPU back.</p>
+another turn each time its instructions need the GPU back.</p>
 </section>
 <section id="configuration">
 <h2>Configuration<a class="headerlink" href="#configuration" title="Link to this heading">¶</a></h2>
@@ -847,7 +847,7 @@ See <a class="reference internal" href="logging.html"><span class="std std-doc">
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=80b1e743"></script>
+</div><script src="../_static/documentation_options.js?v=8742f535"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>

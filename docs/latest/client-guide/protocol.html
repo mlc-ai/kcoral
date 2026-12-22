@@ -845,9 +845,14 @@ process. The declaration applies to the handle as a <code class="docutils litera
 <p>On GPU workers, module uploads execute their imports and top-level Python under
 the GPU lease, regardless of how functions are later selected. Tensor and library
 uploads, <code class="docutils literal notranslate"><span class="pre">get_function</span></code>, ordinary <code class="docutils literal notranslate"><span class="pre">run</span></code> calls and value returns also acquire the
-lease. File uploads and file/folder returns release it after synchronizing;
-byte uploads leave lease ownership unchanged. Final runtime cleanup reacquires
-the lease even after a CPU-only tail.</p>
+lease. File uploads and file/folder returns release it after synchronizing.
+Byte uploads leave lease ownership unchanged, as do returns of plain host data:
+null, booleans, numbers, strings, bytes, and lists, tuples or dictionaries of
+them. Subclasses of these types, memoryviews and values of more than 100,000
+items still acquire it. Final runtime cleanup reacquires the lease even after a
+CPU-only tail; if the program already held the GPU, then under the
+<a class="reference internal" href="../server-guide/launch-the-server.html#share-gpus-fairly-between-clients"><span class="std std-ref"><code class="docutils literal notranslate"><span class="pre">fair</span></code> lease policy</span></a>
+it goes ahead of waiting clients and takes no turn.</p>
 </section>
 <section id="run">
 <h3>run<a class="headerlink" href="#run" title="Link to this heading">¶</a></h3>
@@ -1639,7 +1644,7 @@ The same upload/get_function/run shape supports GPU harnesses and compiler tools
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=80b1e743"></script>
+</div><script src="../_static/documentation_options.js?v=8742f535"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
