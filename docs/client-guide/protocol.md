@@ -304,9 +304,14 @@ process. The declaration applies to the handle as a `run` target only.
 On GPU workers, module uploads execute their imports and top-level Python under
 the GPU lease, regardless of how functions are later selected. Tensor and library
 uploads, `get_function`, ordinary `run` calls and value returns also acquire the
-lease. File uploads and file/folder returns release it after synchronizing;
-byte uploads leave lease ownership unchanged. Final runtime cleanup reacquires
-the lease even after a CPU-only tail.
+lease. File uploads and file/folder returns release it after synchronizing.
+Byte uploads leave lease ownership unchanged, as do returns of plain host data:
+null, booleans, numbers, strings, bytes, and lists, tuples or dictionaries of
+them. Subclasses of these types, memoryviews and values of more than 100,000
+items still acquire it. Final runtime cleanup reacquires the lease even after a
+CPU-only tail; if the program already held the GPU, then under the
+[`fair` lease policy](../server-guide/launch-the-server.md#share-gpus-fairly-between-clients)
+it goes ahead of waiting clients and takes no turn.
 
 ### run
 

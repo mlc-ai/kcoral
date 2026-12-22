@@ -1217,7 +1217,7 @@ def test_benchmark_budgets_survive_the_l2_flush():
 def test_gpu_handoff_frees_unused_cache_and_preserves_live_tensor():
     import torch
 
-    from kcoral.runtime.engine import _drop_gpu
+    from kcoral.runtime.engine import _Collector, _drop_gpu
     from kcoral.runtime.gpu import GPURuntime
 
     runtime = GPURuntime()
@@ -1235,13 +1235,14 @@ def test_gpu_handoff_frees_unused_cache_and_preserves_live_tensor():
             assert torch.cuda.memory_reserved() <= cached_before - 128 * 1024**2
             self.held = False
 
-    lease = Lease()
+    lease, collector = Lease(), _Collector()
     try:
-        _drop_gpu(runtime, lease)
+        _drop_gpu(runtime, lease, collector)
         assert not lease.held
         lease.held = True
         assert live.data_ptr() == pointer
         assert torch.all(live == 7).item()
     finally:
+        collector.resume()
         del live
         runtime.reset()

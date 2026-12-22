@@ -722,6 +722,8 @@ class Worker:
         """
         remaining = timeout
         instruction_remaining: float | None = None
+        finishing = False  # the instructions are over; only cleanup is left
+        had_turn = False  # its instructions held the GPU
         lease_wait_ms = 0.0
         lease_held_ms = 0.0
         held_since: float | None = None
@@ -776,6 +778,7 @@ class Worker:
                     # still attributed to the last one but not on its deadline.
                     if message["__instruction__"] is None:
                         instruction_remaining = None
+                        finishing = True
                         continue
                     instruction_index = message["__instruction__"]
                     instruction_remaining = getattr(
@@ -849,10 +852,18 @@ class Worker:
                     return WorkerResult(message, lease_wait_ms, lease_held_ms)
                 if message["__lease__"] == "acquire":
                     # The child is blocked until we answer, so this may wait freely.
-                    waited_ms = leases.acquire(self._lease_key, self, cancelled=cancelled)
+                    # Cleanup goes first only after a turn: a stream of programs that
+                    # never used the GPU would otherwise keep every other client out.
+                    waited_ms = leases.acquire(
+                        self._lease_key,
+                        self,
+                        cancelled=cancelled,
+                        maintenance=finishing and had_turn,
+                    )
                     if waited_ms is None:
                         raise self._cancel(leases)
                     lease_wait_ms += waited_ms
+                    had_turn = True
                     held_since = time.monotonic()
                     self._conn.send({"__lease__": "granted"})
                 else:

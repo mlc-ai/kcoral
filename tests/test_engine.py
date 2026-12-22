@@ -480,6 +480,86 @@ def test_a_cpu_only_function_hands_the_gpu_over_for_its_call():
     assert lease.acquires == 2 and lease.releases == 1  # final ownership stays with caller
 
 
+@pytest.mark.parametrize(
+    "value, status, grants",
+    [
+        ("{'a': [None, True, 1, 'x'], 'b': (1.5, b'y')}", "COMPLETED", [0, None]),
+        ("[_FakeTensor(b'abcd', 'float32', [1])]", "COMPLETED", [0, 3]),
+        ("SubDict(a=1)", "COMPLETED", [0, 3]),  # may run its own code when read
+        ("cyclic", "FAILED", [0, 3]),
+    ],
+)
+def test_only_plain_data_returns_without_the_gpu(value, status, grants):
+    """``grants``: the instructions that took the GPU, None for final cleanup."""
+    source = (
+        "from support.runtime import _FakeTensor\n\n"
+        "class SubDict(dict): pass\n\n"
+        "cyclic = []\n"
+        "cyclic.append(cyclic)\n\n"
+        f"def main():\n    return {value}\n"
+    )
+    program = Program(
+        [
+            Upload("module", "module", source=source),
+            GetFunction("tail", ref("module"), "main", cpu_only=True),
+            Run("tail_value", ref("tail"), []),
+            Return("value", ref("tail_value")),
+        ]
+    )
+    current, granted_at = [None], []
+
+    class Lease(RecordingLease):
+        def acquire(self):
+            if not self.held:
+                granted_at.append(current[0])
+            super().acquire()
+
+    outcome = execute_for_test(
+        program, FakeRuntime(), Lease(), progress=lambda index: current.__setitem__(0, index)
+    )
+    assert outcome.status == status
+    assert granted_at == grants
+
+
+def test_leftover_gpu_objects_are_freed_only_while_the_gpu_is_held():
+    """Freeing one calls CUDA, whether a GPU step or a cpu_only call left it behind."""
+    lease, freed_while_held = RecordingLease(), []
+
+    class GPUObject:
+        def __init__(self):
+            self.cycle = self  # only a collection frees it
+
+        def __del__(self):
+            freed_while_held.append(lease.held)
+
+    runtime = FakeRuntime()
+    runtime.make_garbage = lambda: GPUObject() and None
+    source = (
+        "import gc\n\n"
+        "def leave():\n    _test_runtime.make_garbage()\n\n"
+        "def tail():\n    gc.collect()\n    _test_runtime.make_garbage()\n"
+        "    return [0.5] * 100_000\n\n"  # encoding it would trigger a collection
+        "def is_collecting():\n    return gc.isenabled()\n"
+    )
+    program = Program(
+        [
+            Upload("module", "module", source=source),
+            GetFunction("leave", ref("module"), "leave"),
+            GetFunction("is_collecting", ref("module"), "is_collecting", cpu_only=True),
+            GetFunction("tail", ref("module"), "tail", cpu_only=True),
+            Run("left", ref("leave"), []),
+            Run("collecting", ref("is_collecting"), []),
+            Run("value", ref("tail"), []),
+            Return("value", ref("value")),
+            Return("collecting", ref("collecting")),
+        ]
+    )
+    outcome = execute_for_test(program, runtime, lease)
+    assert outcome.status == "COMPLETED"
+    assert freed_while_held == [True, True]
+    assert outcome.results["collecting"]["value"] is True  # a long call can free its own garbage
+
+
 # Stands in for uploaded code that reaches the CUDA API despite its declaration.
 CUDA_TOUCHING = (
     "from support.runtime import simulate_cuda_call\n\n"

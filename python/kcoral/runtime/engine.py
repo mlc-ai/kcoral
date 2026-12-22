@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import os
 import sys
 import tempfile
 import traceback
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from typing import IO, Any, Protocol
 
@@ -105,6 +106,7 @@ def _execute_in_workspace(
     current_index: int | None = None
     current: Instruction | None = None
     captured = CapturedOutput()
+    collector = _Collector()
     try:
         with _capture_output(output_limit(program), capture_dir) as captured:
             try:
@@ -113,13 +115,15 @@ def _execute_in_workspace(
                         # Drain earlier GPU work before this instruction's clock starts.
                         # A failure or hang here belongs to the instruction before it.
                         _synchronize(runtime, lease)
+                        if instruction.fn in off_gpu:
+                            _drop_gpu(runtime, lease, collector)
                     current_index, current = index, instruction
                     if progress is not None:
                         # What earlier instructions printed reaches the capture files,
                         # so a worker killed during this one still has it to report.
                         _flush_output()
                         progress(current_index)
-                    _place(instruction, off_gpu, runtime, lease)
+                    _place(instruction, env, off_gpu, runtime, lease, collector)
                     if isinstance(instruction, FileUpload):
                         _materialize_file(
                             workspace_dir,
@@ -155,7 +159,7 @@ def _execute_in_workspace(
                             env[instruction.module.id], instruction.name
                         )
                     elif isinstance(instruction, Run):
-                        env[instruction.id] = _invoke(instruction, env, runtime, off_gpu)
+                        env[instruction.id] = _invoke(instruction, env, runtime, off_gpu, collector)
                     elif isinstance(instruction, FileReturn):
                         checkpoint = encoder.checkpoint()
                         try:
@@ -205,6 +209,7 @@ def _execute_in_workspace(
             progress(None)  # instructions done; cleanup is no instruction's time
         # Handle destruction and reset can touch CUDA, even after a CPU-only tail.
         lease.acquire()
+        collector.resume()
         try:
             # A CUDA fault often surfaces twice: once at an instruction-level sync and
             # again while draining. Keep the first error, tell the owner this process is
@@ -276,7 +281,11 @@ def _execute_in_workspace(
 
 
 def _invoke(
-    instruction: Run, env: dict[str, Any], runtime: Runtime, off_gpu: frozenset[Ref]
+    instruction: Run,
+    env: dict[str, Any],
+    runtime: Runtime,
+    off_gpu: frozenset[Ref],
+    collector: _Collector,
 ) -> Any:
     """Call one ``Run``'s target, in its own frame so the handle and arguments die
     with the instruction. Left in ``execute``'s locals they keep an uploaded
@@ -284,7 +293,10 @@ def _invoke(
     fn = _resolve_fn(instruction.fn, env)
     args = [env[arg.id] if isinstance(arg, Ref) else arg for arg in instruction.args]
     watched = instruction.fn in off_gpu
-    with runtime.forbid_gpu() if watched else nullcontext():
+    if watched:
+        with runtime.forbid_gpu(), collector.running():
+            result = fn(*args)
+    else:
         result = fn(*args)
     if instruction.timeout_seconds is not None and not watched:
         # Kernels launch asynchronously. Drain them inside this instruction's
@@ -359,24 +371,105 @@ def _materialize_file(workspace_dir: str, path: str, data: bytes) -> None:
 
 
 def _place(
-    instruction: Instruction, off_gpu: frozenset[Ref], runtime: Runtime, lease: Lease
+    instruction: Instruction,
+    env: dict[str, Any],
+    off_gpu: frozenset[Ref],
+    runtime: Runtime,
+    lease: Lease,
+    collector: _Collector,
 ) -> None:
     """Hold or drop the GPU for the instruction about to run."""
     if isinstance(instruction, (FileUpload, FileReturn)):
-        _drop_gpu(runtime, lease)
+        _drop_gpu(runtime, lease, collector)
         return
     if isinstance(instruction, Run) and instruction.fn in off_gpu:
         # A compile, typically: hand the GPU over so another worker can measure on it.
-        _drop_gpu(runtime, lease)
+        _drop_gpu(runtime, lease, collector)
         return
     if isinstance(instruction, Upload) and instruction.kind == "bytes":
         return
+    if (
+        isinstance(instruction, Return)
+        and not lease.held
+        and _is_plain(env.get(instruction.value.id))
+    ):
+        return
     lease.acquire()
+    collector.resume()
 
 
-def _drop_gpu(runtime: Runtime, lease: Lease) -> None:
+class _Collector:
+    """Python's cyclic garbage collector, paused while the program has given up the GPU.
+
+    A collection can free GPU objects, which calls CUDA. It still runs during a
+    ``cpu_only`` call, which is watched for that and may need the memory. A program
+    that turned the collector off keeps it off.
+    """
+
+    def __init__(self) -> None:
+        self._paused = False
+
+    def pause(self) -> None:
+        if gc.isenabled():
+            gc.disable()
+            self._paused = True
+
+    def resume(self) -> None:
+        if self._paused:
+            gc.enable()
+            self._paused = False
+
+    @contextmanager
+    def running(self) -> Iterator[None]:
+        paused = self._paused
+        self.resume()
+        try:
+            yield
+        finally:
+            if paused:
+                self.pause()
+
+
+_PLAIN_ITEMS_LIMIT = 100_000
+
+
+def _is_plain(value: Any) -> bool:
+    """Whether ``value`` is plain host data, which encodes without reaching CUDA.
+
+    Exact types only, by identity: any other object can run its own code when read,
+    and a metaclass even when its type is compared or hashed.
+    The item limit ends the walk on a cyclic value, and keeps it cheap on a huge one.
+    """
+    pending, items = [value], 0
+    while pending:
+        value = pending.pop()
+        kind = type(value)
+        if kind is list or kind is tuple or kind is dict:
+            items += len(value)
+            if items > _PLAIN_ITEMS_LIMIT:
+                return False
+            pending.extend(value)
+            if kind is dict:
+                pending.extend(value.values())
+        elif not (
+            value is None
+            or kind is str
+            or kind is int
+            or kind is float
+            or kind is bool
+            or kind is bytes
+            or kind is bytearray
+        ):
+            return False
+    return True
+
+
+def _drop_gpu(runtime: Runtime, lease: Lease, collector: _Collector) -> None:
     """Drain work and release unused memory before handing off the GPU."""
     if lease.held:
+        # Free the program's unreachable GPU objects while that is still safe.
+        collector.pause()
+        gc.collect()
         runtime.prepare_to_release_gpu()
         lease.release()
 
