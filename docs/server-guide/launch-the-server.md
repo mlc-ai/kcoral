@@ -202,8 +202,8 @@ client's long holds can queue another client's short requests behind all of
 them. With `--lease-policy fair`, clients take turns: the lease goes to the
 client served least recently, and each client's own requests stay in arrival
 order. A holder is never interrupted, so a waiting client waits for about
-one hold by each other client, and a worker replacement waits for at most the
-current holder.
+one hold by each other client. Worker replacements and the final cleanup of a
+program that already held the GPU go ahead of every client and take no turn.
 
 ```bash
 kcoral server --lease-policy fair
@@ -222,7 +222,7 @@ so use `fair` only where every client is trusted.
 Fairness applies only to GPU leases; waiting for a free worker stays
 first-come. Turns are counted per lease, not per request or GPU time: a request
 that gives up the GPU partway through, such as for a CPU-only phase, waits for
-another turn each time it needs the GPU back.
+another turn each time its instructions need the GPU back.
 
 ## Configuration
 

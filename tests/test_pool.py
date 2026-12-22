@@ -575,6 +575,63 @@ def test_a_cpu_only_function_hands_the_gpu_over(shared_gpu_pool):
     assert results["compiling"].elapsed_ms > 1000
 
 
+class _Client:
+    """A lease holder standing in for another client's request."""
+
+    def __init__(self, name):
+        self.request_id = self.client = name
+
+
+@pytest.mark.parametrize(
+    ("used_gpu", "holds", "turns"), [(True, "abac", "abc"), (False, "bca", "bca")]
+)
+def test_final_cleanup_goes_first_only_if_the_program_used_the_gpu(used_gpu, holds, turns):
+    """Program ``a`` needs the GPU for cleanup while ``b`` holds it and ``c`` waits.
+
+    Going first unconditionally would let a stream of programs that never use the
+    GPU keep every other client off it. Going first takes no turn.
+    """
+    data = b"data"
+    digest = compute_blob_hash(data)
+    if used_gpu:
+        program = prog(*harness_call("tail", "cpu_sleep", [1.0]), Return("value", Ref("tail")))
+    else:
+        program = Program(
+            [Upload("data", "bytes", blob=digest), Return("value", Ref("data"))],
+            blob_bytes={digest: data},
+        )
+    pool = WorkerPool(
+        [0], fake_runtime_factory, sandbox="none", max_requests_per_worker=0, lease_policy="fair"
+    )
+    leases, b, c = pool._leases, _Client("b"), _Client("c")
+
+    def wait_as_c():
+        leases.acquire(0, c)
+        leases.release(0, c)
+
+    try:
+        results: dict[str, object] = {}
+        first = _submit_into(results, "a", pool, program, request_id="a", client="a")
+        second = threading.Thread(target=wait_as_c)
+        if used_gpu:
+            first.start()
+            wait_until(lambda: leases._history[0])  # ``a`` gave the GPU up for its tail
+        leases.acquire(0, b)
+        second.start()
+        wait_until(lambda: leases.depth(0) == 2)
+        if not used_gpu:
+            first.start()
+        wait_until(lambda: leases.depth(0) == 3)
+        leases.release(0, b)
+        first.join(), second.join()
+
+        assert results["a"].execution.status == "COMPLETED"
+        assert "".join(request_id for _, _, request_id in leases._history[0]) == holds
+        assert "".join(leases._served) == turns  # least recent first
+    finally:
+        pool.shutdown()
+
+
 def test_killing_a_worker_frees_the_gpu_it_held(shared_gpu_pool):
     """A worker killed mid-program cannot release its own lease, so the parent
     does it - otherwise that GPU would be stranded for good."""

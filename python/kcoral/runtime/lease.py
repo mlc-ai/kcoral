@@ -131,7 +131,7 @@ class _LeaseRequest:
     gpu_ids: tuple[int, ...] | None = None
     count: int = 1
     client: str | None = None  # whose request; None is the default client
-    maintenance: bool = False  # True: killing or starting a worker; False: serving a request
+    maintenance: bool = False  # worker kill or start, or a program's final cleanup
 
 
 class GPULeases:
@@ -143,10 +143,11 @@ class GPULeases:
     The lease policy sets the grant order. ``fifo`` grants in arrival order.
     ``fair`` takes turns between clients, so one client's long holds cannot
     queue another's short ones behind all of them: maintenance leases (killing
-    or starting a worker) come first, then the client served least recently,
-    each client's own requests in arrival order. A holder's client is its
-    ``client`` attribute, which the pool sets per request. Under either policy
-    the GPU changes hands only when its holder releases it.
+    or starting a worker, or cleaning up after a finished program) come first,
+    then the client served least recently, each client's own requests in arrival
+    order. A holder's client is its ``client`` attribute, which the pool sets per
+    request. Under either policy the GPU changes hands only when its holder
+    releases it.
     """
 
     def __init__(self, gpu_ids: list[int], policy: LeasePolicy = "fifo") -> None:
