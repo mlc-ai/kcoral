@@ -571,6 +571,28 @@ def main():
     assert not root.exists()
 
 
+@pytest.mark.skipif(os.environ.get("KCORAL_MULTI_GPU_TEST") != "1", reason="requires reserved GPUs")
+def test_multi_gpu_reset_keeps_clean_worker_reusable(require_bubblewrap):
+    from kcoral.runtime.gpu import gpu_runtime_factory
+    from kcoral.runtime.lease import GPULeases
+
+    devices = tuple(map(int, os.environ["KCORAL_TEST_GPUS"].split(",")))
+    if len(devices) < 2:
+        pytest.skip("needs two GPUs")
+    leases = GPULeases(list(devices[:2]))
+    instance = Worker(devices[:2], gpu_runtime_factory, max_requests=0)
+    try:
+        pid = instance.pid
+        program = parsed("def main(): return 1", cpu_only=False)
+        for _ in range(2):
+            result = instance.run(program, 30, leases)
+            assert values(result.execution)["value"] == 1
+            assert result.retire_reason is None
+            assert instance.pid == pid
+    finally:
+        instance.close()
+
+
 def test_background_thread_retires_worker(worker):
     _, reason = run(
         worker,

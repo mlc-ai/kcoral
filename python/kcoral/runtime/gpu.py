@@ -261,12 +261,12 @@ def _call_site(frames: list[traceback.FrameSummary]) -> str:
 
 def _warm_up() -> None:
     """Initialize CUDA under the GPU lease; optional libraries are best-effort."""
-    try:
-        import torch
+    import torch
 
-        torch.cuda.synchronize()  # creates this process's CUDA context
-    except Exception:
-        pass
+    # Reset synchronizes every device. Create the CUDA event threads before the
+    # sandbox snapshots its native threads, including for secondary devices.
+    for device in range(torch.cuda.device_count()):
+        torch.cuda.synchronize(device)
     _register_library_loaders()  # imports tvm_tirx and preloads the CuTe DSL runtime
     try:
         # tvm_tirx reuses the context torch just made, but still opens its own CUDA
