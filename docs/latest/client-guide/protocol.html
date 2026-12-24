@@ -502,7 +502,7 @@ compiler or command-line tool. CPU servers report the available <code class="doc
 <tbody>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">status</span></code></p></td>
 <td><p>string</p></td>
-<td><p>Direct server: <code class="docutils literal notranslate"><span class="pre">ok</span></code> when the handler responds. Router: <code class="docutils literal notranslate"><span class="pre">ok</span></code> when a ready node has connected execution resources, otherwise <code class="docutils literal notranslate"><span class="pre">unavailable</span></code> with HTTP 503</p></td>
+<td><p>Direct server: <code class="docutils literal notranslate"><span class="pre">ok</span></code> while it accepts programs, otherwise <code class="docutils literal notranslate"><span class="pre">unavailable</span></code> with HTTP 503 until it restarts. Router: <code class="docutils literal notranslate"><span class="pre">ok</span></code> when a ready node has connected execution resources, otherwise <code class="docutils literal notranslate"><span class="pre">unavailable</span></code> with HTTP 503</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">instance_id</span></code></p></td>
 <td><p>string</p></td>
@@ -1644,7 +1644,7 @@ The same upload/get_function/run shape supports GPU harnesses and compiler tools
       
     </aside>
   </div>
-</div><script src="../_static/documentation_options.js?v=dfe69ba8"></script>
+</div><script src="../_static/documentation_options.js?v=452775a1"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../_static/scripts/furo.js?v=46bd48cc"></script>
