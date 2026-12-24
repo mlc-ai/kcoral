@@ -1274,6 +1274,14 @@ def _supervise_worker(control, conn, device, factory, max_requests, capture_dir,
                 _terminate_process_tree(runner, grace)
                 orphaned = False
             control.send({"exitcode": runner.exitcode, "orphaned": orphaned})
+        except Exception as exc:
+            # The parent treats this as unconfirmed cleanup, as it would a lost
+            # supervisor, but its event log then names the cause.
+            try:
+                control.send({"error": f"{type(exc).__name__}: {exc}"})
+            except _WORKER_PIPE_FAILURES:
+                pass
+            raise
         finally:
             # Losing the control pipe before a grant leaves cleanup unconfirmed;
             # the parent quarantines the devices instead of authorizing reuse.
