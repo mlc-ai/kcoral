@@ -244,11 +244,16 @@ def create_app(
     app = FastAPI(title="KCoral", version=__version__, lifespan=lifespan)
 
     @app.get("/health", response_model=HealthResponse)
-    async def health(request: Request) -> dict[str, object]:
+    async def health(request: Request, response: Response) -> dict[str, object]:
         """Read endpoint status, load, and compilation environment."""
         pool = request.app.state.pool
+        # A pool that closed itself after an unconfirmed cleanup never reopens,
+        # so report it as the Router does when it has nothing to run on.
+        closing = pool.closing
+        if closing:
+            response.status_code = 503
         return {
-            "status": "ok",
+            "status": "unavailable" if closing else "ok",
             "instance_id": request.app.state.instance_id,
             "started_at": request.app.state.started_at,
             "gpu_count": len(set(worker_gpus)),
@@ -258,7 +263,7 @@ def create_app(
         }
 
     @app.get("/internal/worker-status", include_in_schema=False)
-    async def worker_status(request: Request) -> dict[str, object]:
+    async def worker_status(request: Request, response: Response) -> dict[str, object]:
         """Report worker occupancy to the local supervisor."""
         try:
             local = request.client is not None and ip_address(request.client.host).is_loopback
@@ -267,8 +272,13 @@ def create_app(
         if not local:
             raise HTTPException(status_code=404)
         pool = request.app.state.pool
+        # The supervisor then restarts this server, once it has confirmed that
+        # every process the server left behind is gone.
+        closing = pool.closing
+        if closing:
+            response.status_code = 503
         return {
-            "status": "ok",
+            "status": "unavailable" if closing else "ok",
             "instance_id": request.app.state.instance_id,
             "target": pool.target(),
             "versions": pool.versions(),

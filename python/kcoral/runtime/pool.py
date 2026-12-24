@@ -584,12 +584,23 @@ class WorkerPool:
                         gpu_id=worker.gpu_id,
                         pid=worker.pid,
                     )
+            # Close every worker even if one fails: a worker left open keeps its
+            # process tree alive, and interpreter exit then waits on it forever.
+            failure: WorkerCleanupError | None = None
             for worker in self._workers:
                 if worker not in abandoned:
-                    worker.close()
+                    try:
+                        worker.close()
+                    except WorkerCleanupError as exc:
+                        failure = failure or exc
             for worker in list(self._transient_workers):
-                worker.close()
-                self._transient_workers.remove(worker)
+                try:
+                    worker.close()
+                    self._transient_workers.remove(worker)
+                except WorkerCleanupError as exc:
+                    failure = failure or exc
+            if failure is not None:
+                raise failure
             if self._own_capture_dir is not None and not abandoned:
                 self._own_capture_dir.cleanup()
             self._shutdown_done = True

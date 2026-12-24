@@ -1,5 +1,6 @@
-"""Process-tree inspection used to finish a worker kill that has stalled."""
+"""Process-tree inspection and signalling used to kill a worker."""
 
+import os
 import signal
 import sys
 
@@ -43,3 +44,21 @@ def _fake_process(proc, pid, threads, shared_pending=0):
 def test_every_thread_must_be_killed_or_gone(tmp_path, threads, shared_pending, past):
     _fake_process(tmp_path, 100, threads, shared_pending)
     assert platform_module._past_user_code(100, proc=tmp_path) is past
+
+
+def test_signalling_a_reaped_group_leader_with_live_members_is_a_no_op():
+    """Some kernels report EINVAL, not ESRCH, while the pid still names a group."""
+    read, write = os.pipe()
+    leader = os.fork()
+    if leader == 0:
+        os.setsid()
+        if os.fork() == 0:
+            os.close(write)
+            os.read(read, 1)  # stay in the group until the test ends
+        os._exit(0)
+    try:
+        os.close(read)
+        os.waitpid(leader, 0)
+        platform_module._signal(leader, signal.SIGTERM)
+    finally:
+        os.close(write)

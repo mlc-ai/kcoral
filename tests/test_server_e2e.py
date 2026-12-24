@@ -108,6 +108,17 @@ def test_health():
     assert data["instance_id"]
 
 
+def test_a_closed_pool_is_unavailable_to_clients_and_the_supervisor():
+    app = create_app(ServerConfig(sandbox="none"), runtime_factory=fake_runtime_factory)
+    with TestClient(app, client=("127.0.0.1", 1)) as client:
+        for closed, code, status in [(False, 200, "ok"), (True, 503, "unavailable")]:
+            if closed:
+                app.state.pool.begin_shutdown()
+            for path in ("/health", "/internal/worker-status"):
+                response = client.get(path)
+                assert (response.status_code, response.json()["status"]) == (code, status)
+
+
 def test_health_remains_responsive_while_upload_processing_waits(monkeypatch):
     import kcoral.server.app as app_module
 

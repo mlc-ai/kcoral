@@ -68,9 +68,14 @@ def _environ() -> dict[str, str]:
 def _children(pid: int) -> set[int]:
     """Read every thread: native libraries can launch children off the main thread."""
     children: set[int] = set()
-    for task in Path(f"/proc/{pid}/task").glob("*"):
+    try:
+        # The process can exit at any point here, and listing it then raises too.
+        tasks = os.listdir(f"/proc/{pid}/task")
+    except (FileNotFoundError, ProcessLookupError):
+        return children
+    for task in tasks:
         try:
-            children.update(map(int, (task / "children").read_text().split()))
+            children.update(map(int, Path(f"/proc/{pid}/task/{task}/children").read_text().split()))
         except (FileNotFoundError, ProcessLookupError):
             pass
     return children
@@ -162,6 +167,13 @@ def _pidfd_signal(fd: int, sig: int) -> None:
 def _signal(pid: int, sig: int) -> None:
     try:
         fd = _pidfd_open(pid)
+    except OSError as exc:
+        # The process may have exited since it was listed. That is EINVAL, not
+        # ESRCH, while its pid still names a live process group or session.
+        if exc.errno in (errno.ESRCH, errno.EINVAL):
+            return
+        raise
+    try:
         try:
             # Pin the identity before checking ancestry, so PID reuse cannot
             # direct a cleanup signal at another request's process.

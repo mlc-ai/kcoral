@@ -114,7 +114,7 @@ compiler or command-line tool. CPU servers report the available `tvm_ffi` versio
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `status` | string | Direct server: `ok` when the handler responds. Router: `ok` when a ready node has connected execution resources, otherwise `unavailable` with HTTP 503 |
+| `status` | string | Direct server: `ok` while it accepts programs, otherwise `unavailable` with HTTP 503 until it restarts. Router: `ok` when a ready node has connected execution resources, otherwise `unavailable` with HTTP 503 |
 | `instance_id` | string | Changes on each endpoint restart |
 | `started_at` | string | Endpoint startup time in UTC (RFC 3339) |
 | `gpu_count` | integer or null | Configured GPUs; `0` on CPU servers; `null` on routers |

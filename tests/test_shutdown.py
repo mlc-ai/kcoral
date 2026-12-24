@@ -15,7 +15,7 @@ from support.programs import harness_call, harness_instructions
 from support.runtime import fake_runtime_factory
 
 from kcoral.runtime.pool import PoolBusy, WorkerPool
-from kcoral.runtime.worker import WorkerTimeout
+from kcoral.runtime.worker import WorkerCleanupError, WorkerTimeout
 from kcoral.schemas import Program
 
 
@@ -87,6 +87,20 @@ def test_shutdown_interrupts_replacement_initialization(monkeypatch):
     finally:
         release.set()
         pool.shutdown()
+
+
+def test_shutdown_closes_every_worker_when_one_cleanup_fails():
+    pool = WorkerPool([], fake_runtime_factory, sandbox="none", cpu_workers=3)
+    lost, *others = pool._workers
+    try:
+        os.kill(lost._proc.pid, signal.SIGKILL)
+        lost._proc.join()
+        with pytest.raises(WorkerCleanupError, match="supervisor lost"):
+            pool.shutdown()
+        assert not any(worker._proc.is_alive() for worker in others)
+    finally:
+        for worker in others:
+            worker.close()
 
 
 def test_cancelled_future_still_drains_with_a_saturated_executor():
