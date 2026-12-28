@@ -362,6 +362,25 @@ def _server_options(tmp_path, port, *, routed=False):
     return options
 
 
+def test_server_keeps_idle_connections_longer_than_the_client(monkeypatch):
+    import uvicorn
+
+    started = []
+
+    class Server:
+        def __init__(self, config, app):
+            started.append(config)
+
+        def run(self):
+            pass
+
+    components = (uvicorn, lambda config: None, Server)
+    monkeypatch.setattr(commands, "server_components", lambda: components)
+    commands.serve(build_parser().parse_args(["--device", "cpu"]))
+    # Otherwise a delayed request can arrive on a connection that the server has just closed.
+    assert started[0].timeout_keep_alive >= httpx.Limits().keepalive_expiry + 60
+
+
 @pytest.mark.parametrize("routed", [False, True])
 def test_public_server_runs_directly_or_supervises_a_routed_node(tmp_path, routed):
     from concurrent.futures import ThreadPoolExecutor

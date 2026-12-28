@@ -14,6 +14,11 @@ from kcoral.config import ServerConfig, check_kill_lease_seconds
 
 _DEFAULTS = ServerConfig()
 
+# A client that reuses an idle connection fails if the server closes it while the request is on its
+# way. uvicorn closes after 5 s, just when httpx stops reusing, so a short network delay near that
+# limit can lose a request.
+_KEEP_ALIVE_SECONDS = 120
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -225,7 +230,10 @@ def serve(args: argparse.Namespace) -> None:
         _warn_if_visible_devices_set()
     uvicorn, create_app, shutdown_server = server_components()
     app = create_app(config)
-    shutdown_server(uvicorn.Config(app, host=args.host, port=args.port), app).run()
+    uvicorn_config = uvicorn.Config(
+        app, host=args.host, port=args.port, timeout_keep_alive=_KEEP_ALIVE_SECONDS
+    )
+    shutdown_server(uvicorn_config, app).run()
 
 
 def server_components():
